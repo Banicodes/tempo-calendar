@@ -51,6 +51,8 @@ jobs:
             flutter create --platforms=linux --org app.tempo --project-name tempo_calendar .
           fi
       - run: flutter pub get
+      - name: Fix deprecated literal operator in flutter_secure_storage_linux
+        run: sed -i 's/"" _json/""_json/g' linux/flutter/ephemeral/.plugin_symlinks/flutter_secure_storage_linux/linux/include/json.hpp
       - run: |
           flutter build linux --release \
             --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
