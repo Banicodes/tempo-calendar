@@ -1,40 +1,43 @@
-# Tempo Calendar v4.0.2 (Native Flutter · Android & Linux)
+# Tempo Calendar (v4.0.8)
 
-Secure, local-first calendar, recurring tasks, Pomodoro focus studio, and programmable reports with instant Supabase Realtime sync and OS-secured OAuth PKCE sessions.
+Native Flutter calendar, recurring tasks, Pomodoro focus studio, and programmable reports for **Android** and **Linux (Arch / CachyOS)** — backed by Supabase Postgres RLS, Realtime WebSocket sync, and optional scoped AI assistant tokens.
 
-## 1. Supabase Setup (Free Tier)
-1. Create a free Supabase project.
-2. In **SQL Editor**, run:
-   - `supabase/migrations/001_secure_rls_schema.sql`
-   - `supabase/migrations/002_ai_api_tokens.sql`
-3. In **Authentication -> Providers**, enable **Email** and **Google** (paste your Google Cloud OAuth Web Client ID & Secret; set Google's Authorized Redirect URI to `https://<your-ref>.supabase.co/auth/v1/callback`).
-4. In **Authentication -> URL Configuration**:
-   - Set **Site URL** to `https://banicodes.github.io/tempo-calendar/`
-   - Add **Redirect URLs**:
-     - `app.tempo.calendar://**` (Android deep-link)
-     - `http://127.0.0.1:43821/callback` (Linux desktop loopback)
-5. Optional AI Assistant Edge Function:
-   ```sh
-   npx supabase login
-   npx supabase link --project-ref <your-ref>
-   npx supabase functions deploy tempo-ai --no-verify-jwt --use-api
-   ```
+## Highlights in v4.0.8
+- **Zero-Loss Queue-First Sync:** Writes persist to the local outbox before network send, clear strictly by unique `opId`, use LWW + tombstone conflict checks on flush, paginate past PostgREST's 1,000-row cap, and warn before signing out with unsynced changes.
+- **Seamless Offline Mode:** Local offline data survives sign-out, migrates automatically into your account when you sign in, and Settings includes a direct **Sign In to Sync** button.
+- **Real Recurrence & Multi-Day Events:** Daily/weekly tasks auto-reset with anti-streak-farming protection; daily/weekly events expand in reports and 30-day reminders; event editing supports full start/end date+time pickers and preserves custom categories/durations.
+- **Persisted Pomodoro & Instant Startup:** Non-blocking local startup (`runApp()` immediately), persisted Pomodoro timer with scheduled Android end notifications, and honest `Live` / `Reconnecting` / `Offline` sync status.
+- **Scoped & Expiring AI Tokens:** Configurable `read`/`write`/`delete` scopes, expiration dates, individual revocation, 20-token quota, and 60 req/min per-token rate limiting on the `tempo-ai` Edge Function.
 
-## 2. GitHub Pages & Automated Builds
-1. Push this repo to `https://github.com/Banicodes/tempo-calendar`.
-2. In **Settings -> Secrets and variables -> Actions**, add:
-   - `SUPABASE_URL` (e.g. `https://<ref>.supabase.co`)
-   - `SUPABASE_ANON_KEY` (your publishable anon key — never `service_role`)
-   - Optional (recommended for Obtainium upgrades): `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASS`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`
-3. In **Settings -> Pages**, set Source to **Deploy from a branch -> `main` -> `/docs`**. Live at `https://banicodes.github.io/tempo-calendar/`.
-4. Tag a release to compile both `tempo-android.apk` and `tempo-linux-x86_64.tar.gz` (CI pins Java 17 for Android Gradle):
-   ```sh
-   git tag v4.0.2 && git push origin v4.0.2
-   ```
+## Install
 
-## 3. Arch / CachyOS Installation
-Direct pacman install from `aur/PKGBUILD`:
-```sh
-mkdir -p /tmp/tempo-pkg && cd /tmp/tempo-pkg && curl -sLO https://raw.githubusercontent.com/Banicodes/tempo-calendar/main/aur/PKGBUILD && makepkg -si
+### Arch / CachyOS (checksum-verified `PKGBUILD`)
+```bash
+mkdir -p /tmp/tempo-pkg && cd /tmp/tempo-pkg && curl -fsSLO https://github.com/Banicodes/tempo-calendar/releases/latest/download/PKGBUILD && makepkg -si
 ```
-*(When Arch reopens new AUR account registrations, run `updpkgsums && makepkg --printsrcinfo > .SRCINFO` in `aur/` and push to `ssh://aur@aur.archlinux.org/tempo-calendar-bin.git`.)*
+
+### Android
+Download `tempo-android.apk` from the [latest GitHub Release](https://github.com/Banicodes/tempo-calendar/releases/latest) (or track this repository in **Obtainium**).
+
+## Development & Release Checklist
+
+1. **Generate platform folders & lock dependencies locally (recommended):**
+   ```bash
+   flutter create --platforms=linux,android --org app.tempo --project-name tempo_calendar .
+   flutter pub get && git add pubspec.lock
+   ```
+2. **Run unit tests:**
+   ```bash
+   flutter test
+   ```
+3. **Database migrations & Edge Function:**
+   Apply `supabase/migrations/001_secure_rls_schema.sql` and `supabase/migrations/002_ai_api_tokens.sql` in the Supabase SQL Editor, then deploy the Edge Function:
+   ```bash
+   npx supabase functions deploy tempo-ai --no-verify-jwt --use-api --project-ref <YOUR_PROJECT_REF>
+   ```
+4. **Required GitHub Actions Secrets for tagged `v*` releases:**
+   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`
+   - `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASS`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS` (required on `v*` tags so releases are always consistently release-signed)
+
+## License
+MIT — see [LICENSE](LICENSE).

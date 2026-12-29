@@ -1,6 +1,7 @@
 # Maintainer: Banicodes <https://github.com/Banicodes/tempo-calendar>
 pkgname=tempo-calendar-bin
-pkgver=4.0.2
+pkgver=4.0.8
+_tag=4.0.8
 pkgrel=1
 pkgdesc="Secure Flutter calendar, recurring tasks, Pomodoro focus studio, and programmable reports"
 arch=('x86_64')
@@ -11,8 +12,8 @@ optdepends=(
   'gnome-keyring: Secret Service backend for encrypted session storage'
   'kwallet: KDE Wallet Secret Service backend for encrypted session storage'
 )
-source=("$pkgname-$pkgver.tar.gz::https://github.com/Banicodes/tempo-calendar/releases/download/v$pkgver/tempo-linux-x86_64.tar.gz")
-sha256sums=('SKIP') # Run `updpkgsums` after publishing the GitHub Release before uploading to AUR
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Banicodes/tempo-calendar/releases/download/v$_tag/tempo-linux-x86_64.tar.gz")
+sha256sums=('REPLACE_WITH_SHA256_FROM_RELEASE')
 
 package() {
   install -d "$pkgdir/opt/tempo-calendar" "$pkgdir/usr/bin"
@@ -20,16 +21,24 @@ package() {
   chmod 755 "$pkgdir/opt/tempo-calendar/tempo_calendar"
   ln -s /opt/tempo-calendar/tempo_calendar "$pkgdir/usr/bin/tempo-calendar"
 
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/tempo_calendar.desktop" << 'DESKTOP_EOF'
+  if [ -f "$srcdir/tempo-calendar/tempo_icon.png" ]; then
+    install -Dm644 "$srcdir/tempo-calendar/tempo_icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/app.tempo.tempo_calendar.png"
+  fi
+
+  if [ -f "$srcdir/tempo-calendar/LICENSE" ]; then
+    install -Dm644 "$srcdir/tempo-calendar/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/app.tempo.tempo_calendar.desktop" << 'DESKTOP_EOF'
 [Desktop Entry]
 Version=1.0
 Name=Tempo Calendar
 Comment=Realtime-synced calendar, tasks, Pomodoro focus studio, and reports
 Exec=/usr/bin/tempo-calendar
-Icon=office-calendar
+Icon=app.tempo.tempo_calendar
 Terminal=false
 Type=Application
 Categories=Office;Calendar;Utility;
-StartupWMClass=tempo_calendar
+StartupWMClass=app.tempo.tempo_calendar
 DESKTOP_EOF
 }

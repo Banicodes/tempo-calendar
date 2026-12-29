@@ -1,0 +1,523 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/models.dart';
+
+/// User-customizable calendar category with an arbitrary RGB color.
+class TempoCategory {
+  final String id;
+  final String label;
+  final int colorValue;
+
+  const TempoCategory({
+    required this.id,
+    required this.label,
+    required this.colorValue,
+  });
+
+  Color get color => Color(colorValue);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'label': label,
+        'color': colorValue,
+      };
+
+  factory TempoCategory.fromJson(Map<String, dynamic> json) {
+    final rawId = (json['id'] as String? ?? '').trim().toLowerCase();
+    final rawLabel = (json['label'] as String? ?? rawId).trim();
+    final rawColor = json['color'];
+    final colorInt = rawColor is int ? (0xFF000000 | (rawColor & 0x00FFFFFF)) : 0xFF4F46E5;
+    return TempoCategory(
+      id: rawId.isEmpty ? 'custom' : rawId,
+      label: rawLabel.isEmpty ? 'Custom' : rawLabel,
+      colorValue: colorInt,
+    );
+  }
+}
+
+/// Persisted store for user-defined categories, preset colors, and per-event color overrides.
+class TempoColorStore extends ChangeNotifier {
+  TempoColorStore._();
+  static final TempoColorStore instance = TempoColorStore._();
+
+  static const _catsPrefsKey = 'tempo_categories_v4';
+  static const _eventColorsPrefsKey = 'tempo_event_colors_v4';
+
+  static const List<TempoCategory> defaultPresets = [
+    TempoCategory(id: 'focus', label: 'Focus', colorValue: 0xFF8B5CF6),
+    TempoCategory(id: 'work', label: 'Work', colorValue: 0xFF0EA5E9),
+    TempoCategory(id: 'study', label: 'Study', colorValue: 0xFF4F46E5),
+    TempoCategory(id: 'meeting', label: 'Meeting', colorValue: 0xFFF59E0B),
+    TempoCategory(id: 'personal', label: 'Personal', colorValue: 0xFF10B981),
+  ];
+
+  List<TempoCategory> _categories = List<TempoCategory>.from(defaultPresets);
+  Map<String, int> _eventColors = {};
+  bool _loaded = false;
+
+  List<TempoCategory> get categories => List.unmodifiable(_categories);
+  Map<String, int> get eventColors => Map.unmodifiable(_eventColors);
+  bool get isLoaded => _loaded;
+
+  /// Loads saved categories and event color overrides from SharedPreferences.
+  Future<void> load({bool force = false}) async {
+    if (_loaded && !force) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final rawCats = prefs.getString(_catsPrefsKey);
+      if (rawCats != null && rawCats.isNotEmpty) {
+        final decoded = jsonDecode(rawCats);
+        if (decoded is List) {
+          final parsed = <TempoCategory>[];
+          final seen = <String>{};
+          for (final item in decoded) {
+            if (item is Map<String, dynamic>) {
+              final cat = TempoCategory.fromJson(item);
+              if (seen.add(cat.id)) parsed.add(cat);
+            }
+          }
+          _categories = parsed;
+        }
+      } else {
+        _categories = List<TempoCategory>.from(defaultPresets);
+      }
+
+      final rawEv = prefs.getString(_eventColorsPrefsKey);
+      if (rawEv != null && rawEv.isNotEmpty) {
+        final decoded = jsonDecode(rawEv);
+        if (decoded is Map) {
+          _eventColors = {
+            for (final entry in decoded.entries)
+              if (entry.key is String && entry.value is int)
+                entry.key as String: 0xFF000000 | ((entry.value as int) & 0x00FFFFFF),
+          };
+        }
+      } else {
+        _eventColors = {};
+      }
+    } catch (_) {
+      _categories = List<TempoCategory>.from(defaultPresets);
+      _eventColors = {};
+    }
+    _loaded = true;
+    notifyListeners();
+  }
+
+  /// Resets in-memory state for unit tests.
+  void resetInMemoryForTest() {
+    _categories = List<TempoCategory>.from(defaultPresets);
+    _eventColors = {};
+    _loaded = false;
+    notifyListeners();
+  }
+
+  Future<void> _persist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _catsPrefsKey,
+        jsonEncode(_categories.map((c) => c.toJson()).toList()),
+      );
+      await prefs.setString(_eventColorsPrefsKey, jsonEncode(_eventColors));
+    } catch (_) {}
+  }
+
+  static String normalizeId(String raw) {
+    final cleaned = raw.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '_');
+    return cleaned.isEmpty ? 'custom' : cleaned;
+  }
+
+  Future<TempoCategory> addOrUpdateCategory(
+    String label,
+    Color color, {
+    String? existingId,
+  }) async {
+    final cleanLabel = label.trim();
+    final id = existingId != null && existingId.trim().isNotEmpty
+        ? existingId.trim().toLowerCase()
+        : normalizeId(cleanLabel);
+    final updated = TempoCategory(
+      id: id,
+      label: cleanLabel.isEmpty ? id : cleanLabel,
+      colorValue: 0xFF000000 | (color.value & 0x00FFFFFF),
+    );
+    final idx = _categories.indexWhere((c) => c.id == id);
+    if (idx >= 0) {
+      _categories = [..._categories]..[idx] = updated;
+    } else {
+      _categories = [..._categories, updated];
+    }
+    notifyListeners();
+    await _persist();
+    return updated;
+  }
+
+  Future<void> deleteCategory(String id) async {
+    final key = id.trim().toLowerCase();
+    _categories = _categories.where((c) => c.id != key).toList();
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> resetToPresets() async {
+    _categories = List<TempoCategory>.from(defaultPresets);
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> setEventColor(String eventId, Color? color) async {
+    if (color == null) {
+      _eventColors = Map<String, int>.from(_eventColors)..remove(eventId);
+    } else {
+      _eventColors = Map<String, int>.from(_eventColors)
+        ..[eventId] = 0xFF000000 | (color.value & 0x00FFFFFF);
+    }
+    notifyListeners();
+    await _persist();
+  }
+
+  Color? eventColorOverride(String eventId) {
+    final v = _eventColors[eventId];
+    return v == null ? null : Color(v);
+  }
+
+  String labelForCategory(String categoryId) {
+    final key = categoryId.trim().toLowerCase();
+    for (final c in _categories) {
+      if (c.id == key || c.label.toLowerCase() == key) return c.label;
+    }
+    if (key.isEmpty) return 'General';
+    return key[0].toUpperCase() + key.substring(1);
+  }
+
+  Color colorForCategory(String category) {
+    final key = category.trim().toLowerCase();
+    for (final c in _categories) {
+      if (c.id == key || c.label.toLowerCase() == key) return c.color;
+    }
+    var hash = 0;
+    for (final unit in key.codeUnits) {
+      hash = (hash * 31 + unit) & 0x7fffffff;
+    }
+    return TempoColors.swatches[hash % TempoColors.swatches.length];
+  }
+
+  Color colorForEvent(TempoEvent e) {
+    final override = _eventColors[e.id];
+    if (override != null) return Color(override);
+    return colorForCategory(e.category);
+  }
+
+  static Color? parseHexColor(String raw) {
+    var hex = raw.trim().replaceAll('#', '');
+    if (hex.length == 3) {
+      hex = hex.split('').map((ch) => '$ch$ch').join();
+    }
+    if (hex.length != 6) return null;
+    final parsed = int.tryParse(hex, radix: 16);
+    if (parsed == null) return null;
+    return Color(0xFF000000 | parsed);
+  }
+
+  static String toHex(Color c) {
+    final rgb = (c.value & 0x00FFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase();
+    return '#$rgb';
+  }
+}
+
+/// Tailwind-matched design tokens mirroring tempo-calendar.html.
+class TempoColors {
+  // Brand
+  static const indigo50 = Color(0xFFEEF2FF);
+  static const indigo100 = Color(0xFFE0E7FF);
+  static const indigo400 = Color(0xFF818CF8);
+  static const indigo500 = Color(0xFF6366F1);
+  static const indigo600 = Color(0xFF4F46E5);
+  static const indigo700 = Color(0xFF4338CA);
+  static const indigo950 = Color(0xFF1E1B4B);
+
+  // Slate neutrals
+  static const slate50 = Color(0xFFF8FAFC);
+  static const slate100 = Color(0xFFF1F5F9);
+  static const slate200 = Color(0xFFE2E8F0);
+  static const slate300 = Color(0xFFCBD5E1);
+  static const slate400 = Color(0xFF94A3B8);
+  static const slate500 = Color(0xFF64748B);
+  static const slate600 = Color(0xFF475569);
+  static const slate700 = Color(0xFF334155);
+  static const slate800 = Color(0xFF1E293B);
+  static const slate900 = Color(0xFF0F172A);
+  static const slate950 = Color(0xFF020617);
+
+  // Semantic accents
+  static const emerald50 = Color(0xFFECFDF5);
+  static const emerald500 = Color(0xFF10B981);
+  static const emerald700 = Color(0xFF047857);
+  static const emerald950 = Color(0xFF022C22);
+
+  static const rose50 = Color(0xFFFFF1F2);
+  static const rose500 = Color(0xFFF43F5E);
+  static const rose600 = Color(0xFFE11D48);
+  static const rose950 = Color(0xFF4C0519);
+
+  static const amber500 = Color(0xFFF59E0B);
+  static const orange500 = Color(0xFFF97316);
+  static const sky500 = Color(0xFF0EA5E9);
+  static const cyan500 = Color(0xFF06B6D4);
+  static const violet500 = Color(0xFF8B5CF6);
+  static const pink500 = Color(0xFFEC4899);
+  static const teal500 = Color(0xFF14B8A6);
+  static const lime500 = Color(0xFF84CC16);
+  static const red500 = Color(0xFFEF4444);
+
+  /// 12 curated Tailwind swatches for quick picking alongside full custom HSL/Hex input.
+  static const List<Color> swatches = [
+    indigo600,
+    sky500,
+    emerald500,
+    amber500,
+    pink500,
+    violet500,
+    teal500,
+    rose500,
+    orange500,
+    cyan500,
+    lime500,
+    slate500,
+  ];
+
+  static Color forEvent(TempoEvent e) => TempoColorStore.instance.colorForEvent(e);
+
+  static Color forCategory(String category) => TempoColorStore.instance.colorForCategory(category);
+
+  static Color forPriority(String priority) {
+    switch (priority.toUpperCase()) {
+      case 'P1':
+        return rose600;
+      case 'P2':
+        return amber500;
+      case 'P3':
+        return sky500;
+      default:
+        return slate400;
+    }
+  }
+}
+
+/// Concrete occurrence of a [TempoEvent] on a specific local calendar day.
+class EventOccurrence {
+  final TempoEvent event;
+  final DateTime startLocal;
+  final DateTime endLocal;
+  final DateTime day;
+
+  const EventOccurrence({
+    required this.event,
+    required this.startLocal,
+    required this.endLocal,
+    required this.day,
+  });
+
+  double get startMinutes => startLocal.hour * 60.0 + startLocal.minute;
+  double get endMinutes {
+    final sameDay = startLocal.year == endLocal.year &&
+        startLocal.month == endLocal.month &&
+        startLocal.day == endLocal.day;
+    if (!sameDay) return 24 * 60.0;
+    final mins = endLocal.hour * 60.0 + endLocal.minute;
+    return mins <= startMinutes ? (startMinutes + 30).clamp(0, 24 * 60.0) : mins;
+  }
+
+  double get durationHours => (endMinutes - startMinutes) / 60.0;
+}
+
+/// Layout slot for overlapping events within a single day column.
+class PositionedOccurrence {
+  final EventOccurrence occurrence;
+  final int col;
+  final int colCount;
+
+  const PositionedOccurrence({
+    required this.occurrence,
+    required this.col,
+    required this.colCount,
+  });
+}
+
+/// Calendar date and recurrence expansion utilities.
+class CalendarGridHelper {
+  static DateTime startOfDay(DateTime d) => DateTime(d.year, d.month, d.day);
+
+  static bool isSameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  /// Returns Monday of the week containing [anchor].
+  static DateTime startOfWeekMonday(DateTime anchor) {
+    final d = startOfDay(anchor);
+    final diff = d.weekday - DateTime.monday;
+    return DateTime(d.year, d.month, d.day - diff);
+  }
+
+  /// Expands [events] (including `daily` and `weekly` recurrences) onto [day].
+  static List<EventOccurrence> occurrencesForDay(
+    List<TempoEvent> events,
+    DateTime day, {
+    Set<String>? hiddenCategories,
+  }) {
+    final target = startOfDay(day);
+    final out = <EventOccurrence>[];
+
+    for (final e in events) {
+      if (hiddenCategories != null &&
+          hiddenCategories.contains(e.category.trim().toLowerCase())) {
+        continue;
+      }
+      final s = e.startAt.toLocal();
+      final en = e.endAt.toLocal();
+      final eventDay = startOfDay(s);
+      final rec = e.recurrence.trim().toLowerCase();
+      final dur = en.difference(s);
+      final safeDur = dur.inMinutes < 1 ? const Duration(minutes: 30) : dur;
+
+      if (rec == 'daily') {
+        if (!target.isBefore(eventDay)) {
+          final occStart = DateTime(target.year, target.month, target.day, s.hour, s.minute);
+          out.add(EventOccurrence(
+            event: e,
+            startLocal: occStart,
+            endLocal: occStart.add(safeDur),
+            day: target,
+          ));
+        }
+      } else if (rec == 'weekly') {
+        if (!target.isBefore(eventDay) && target.weekday == eventDay.weekday) {
+          final occStart = DateTime(target.year, target.month, target.day, s.hour, s.minute);
+          out.add(EventOccurrence(
+            event: e,
+            startLocal: occStart,
+            endLocal: occStart.add(safeDur),
+            day: target,
+          ));
+        }
+      } else {
+        if (isSameDay(eventDay, target)) {
+          out.add(EventOccurrence(
+            event: e,
+            startLocal: s,
+            endLocal: en.isAfter(s) ? en : s.add(const Duration(minutes: 30)),
+            day: target,
+          ));
+        }
+      }
+    }
+
+    out.sort((a, b) {
+      final c = a.startMinutes.compareTo(b.startMinutes);
+      if (c != 0) return c;
+      return a.endMinutes.compareTo(b.endMinutes);
+    });
+    return out;
+  }
+
+  /// Assigns side-by-side column indices for overlapping events in a day column.
+  static List<PositionedOccurrence> layoutDayOccurrences(List<EventOccurrence> items) {
+    if (items.isEmpty) return const [];
+    final sorted = [...items]..sort((a, b) {
+        final c = a.startMinutes.compareTo(b.startMinutes);
+        return c != 0 ? c : b.endMinutes.compareTo(a.endMinutes);
+      });
+
+    final result = <PositionedOccurrence>[];
+    var cluster = <EventOccurrence>[];
+    double clusterEnd = -1;
+
+    void flushCluster() {
+      if (cluster.isEmpty) return;
+      final colEnds = <double>[];
+      final assignedCols = <int>[];
+      for (final occ in cluster) {
+        var placed = -1;
+        for (var i = 0; i < colEnds.length; i++) {
+          if (colEnds[i] <= occ.startMinutes) {
+            placed = i;
+            colEnds[i] = occ.endMinutes;
+            break;
+          }
+        }
+        if (placed == -1) {
+          placed = colEnds.length;
+          colEnds.add(occ.endMinutes);
+        }
+        assignedCols.add(placed);
+      }
+      final totalCols = colEnds.length;
+      for (var i = 0; i < cluster.length; i++) {
+        result.add(PositionedOccurrence(
+          occurrence: cluster[i],
+          col: assignedCols[i],
+          colCount: totalCols,
+        ));
+      }
+      cluster = [];
+      clusterEnd = -1;
+    }
+
+    for (final occ in sorted) {
+      if (cluster.isEmpty || occ.startMinutes < clusterEnd) {
+        cluster.add(occ);
+        if (occ.endMinutes > clusterEnd) clusterEnd = occ.endMinutes;
+      } else {
+        flushCluster();
+        cluster.add(occ);
+        clusterEnd = occ.endMinutes;
+      }
+    }
+    flushCluster();
+    return result;
+  }
+}
+
+ThemeData buildTempoLightTheme() {
+  return ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.light,
+    scaffoldBackgroundColor: TempoColors.slate50,
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: TempoColors.indigo600,
+      brightness: Brightness.light,
+      surface: Colors.white,
+    ),
+    dividerColor: TempoColors.slate200,
+    cardTheme: CardTheme(
+      color: Colors.white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: TempoColors.slate200),
+      ),
+    ),
+  );
+}
+
+ThemeData buildTempoDarkTheme() {
+  return ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    scaffoldBackgroundColor: TempoColors.slate950,
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: TempoColors.indigo500,
+      brightness: Brightness.dark,
+      surface: TempoColors.slate900,
+    ),
+    dividerColor: TempoColors.slate800,
+    cardTheme: CardTheme(
+      color: TempoColors.slate900,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: TempoColors.slate800),
+      ),
+    ),
+  );
+}

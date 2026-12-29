@@ -1,7 +1,7 @@
 name: tempo_calendar
 description: Secure, local-first, realtime-synced calendar, recurring tasks, Pomodoro focus studio, and programmable reports for Android and Linux.
 publish_to: 'none'
-version: 4.0.2+3
+version: 4.1.0+10
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -9,7 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  supabase_flutter: ^2.8.0
+  supabase_flutter: ^2.15.0
   flutter_local_notifications: ^17.2.3
   flutter_secure_storage: ^9.2.4
   shared_preferences: ^2.3.2
@@ -18,7 +18,7 @@ dependencies:
   intl: ^0.19.0
   fl_chart: ^0.69.0
   uuid: ^4.5.1
-  crypto: ^3.0.5
+  crypto: ^3.0.6
 
 dev_dependencies:
   flutter_test:
@@ -27,6 +27,8 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icon/tempo_icon.png
 
 dependency_overrides:
   app_links: 6.4.0

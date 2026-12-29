@@ -31,6 +31,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Future<void> _submitEmail() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
+    widget.service.clearError();
     setState(() { _busy = true; _error = null; _info = null; });
     try {
       if (_isSignUp) {
@@ -49,6 +50,7 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _signInGoogle() async {
+    widget.service.clearError();
     setState(() { _busy = true; _error = null; _info = null; });
     try {
       await widget.service.signInWithGoogle();
@@ -77,7 +79,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Icon(Icons.schedule_rounded, size: 52, color: cs.primary),
+                    Center(child: ClipRRect(borderRadius: BorderRadius.circular(14), child: Image.asset('assets/icon/tempo_icon.png', width: 56, height: 56, fit: BoxFit.cover))),
                     const SizedBox(height: 12),
                     Text('Tempo Calendar', textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold)),
                     const SizedBox(height: 6),
@@ -129,12 +131,12 @@ class _AuthScreenState extends State<AuthScreen> {
                       child: Text(_isSignUp ? 'Create Account' : 'Sign In with Email'),
                     ),
                     TextButton(
-                      onPressed: _busy ? null : () => setState(() { _isSignUp = !_isSignUp; _error = null; _info = null; }),
+                      onPressed: _busy ? null : () { widget.service.clearError(); setState(() { _isSignUp = !_isSignUp; _error = null; _info = null; }); },
                       child: Text(_isSignUp ? 'Already have an account? Sign in' : 'Need an account? Sign up'),
                     ),
                     const Divider(height: 28),
                     TextButton(
-                      onPressed: widget.onSkipOffline,
+                      onPressed: _busy ? null : widget.onSkipOffline,
                       child: const Text('Continue Offline (Local Only)'),
                     ),
                   ],
