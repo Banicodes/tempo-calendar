@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
@@ -13,38 +14,75 @@ class NotificationService {
 
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
+  int _syncGen = 0;
+  int _instantCounter = 0;
+  Future<void> _queue = Future.value();
   String localTzName = 'UTC';
 
   static const _focusChannelId = 'tempo_focus';
   static const _eventChannelId = 'tempo_event_reminders';
+  static const _pomoEndId = 0x3fffffff; // Reserved single ID for Pomodoro end notification
+  static const _maxEventId = 0x3ffffffe; // 0..0x3ffffffe reserved for event reminders
+  static const _horizonDays = 30;
 
-  int stableEventId(String eventId) {
-    final digest = sha256.convert(utf8.encode(eventId)).bytes;
+  Future<void> _enqueue(Future<void> Function() task) {
+    final next = _queue.then((_) => task()).catchError((_) {});
+    _queue = next;
+    return next;
+  }
+
+  int stableEventId(String key) {
+    final digest = sha256.convert(utf8.encode(key)).bytes;
     final val = (digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3];
-    // Reserve 0..0x3fffffff for scheduled event reminders
-    return val & 0x3fffffff;
+    return val & _maxEventId;
   }
 
   int _instantId() {
-    // Reserve 0x40000000..0x7fffffff for instant alerts
-    return 0x40000000 | (DateTime.now().millisecondsSinceEpoch & 0x3fffffff);
+    _instantCounter = (_instantCounter + 1) & 0x3fff;
+    final tsPart = (DateTime.now().millisecondsSinceEpoch & 0xffff) << 14;
+    return 0x40000000 | ((tsPart | _instantCounter) & 0x3fffffff);
+  }
+
+  String? _extractZoneFromPath(String path) {
+    final idx = path.indexOf('zoneinfo/');
+    if (idx == -1) return null;
+    var zone = path.substring(idx + 'zoneinfo/'.length).trim();
+    if (zone.startsWith('posix/')) zone = zone.substring('posix/'.length);
+    if (zone.startsWith('right/')) zone = zone.substring('right/'.length);
+    return zone.isEmpty ? null : zone;
   }
 
   String? _detectLinuxTimezone() {
-    final envTz = Platform.environment['TZ'];
-    if (envTz != null && envTz.isNotEmpty && !envTz.startsWith(':')) return envTz.trim();
+    final candidates = <String>[];
+    final envTz = Platform.environment['TZ']?.trim();
+    if (envTz != null && envTz.isNotEmpty) {
+      final raw = envTz.startsWith(':') ? envTz.substring(1).trim() : envTz;
+      if (raw.startsWith('/')) {
+        final fromPath = _extractZoneFromPath(raw);
+        if (fromPath != null) candidates.add(fromPath);
+      } else if (raw.isNotEmpty) {
+        candidates.add(raw);
+      }
+    }
+    try {
+      final resolved = Link('/etc/localtime').resolveSymbolicLinksSync();
+      final zone = _extractZoneFromPath(resolved);
+      if (zone != null) candidates.add(zone);
+    } catch (_) {}
     try {
       final f = File('/etc/timezone');
       if (f.existsSync()) {
         final t = f.readAsStringSync().trim();
-        if (t.isNotEmpty) return t;
+        if (t.isNotEmpty) candidates.add(t);
       }
     } catch (_) {}
-    try {
-      final resolved = Link('/etc/localtime').resolveSymbolicLinksSync();
-      final idx = resolved.indexOf('zoneinfo/');
-      if (idx != -1) return resolved.substring(idx + 'zoneinfo/'.length);
-    } catch (_) {}
+
+    for (final c in candidates) {
+      try {
+        tz.getLocation(c);
+        return c;
+      } catch (_) {}
+    }
     return null;
   }
 
@@ -88,10 +126,23 @@ class NotificationService {
           description: 'Upcoming scheduled calendar reminders',
           importance: Importance.max,
         ));
-        await android?.requestNotificationsPermission();
-        await android?.requestExactAlarmsPermission();
       }
       _initialized = true;
+    } catch (_) {}
+
+    if (_initialized && Platform.isAndroid) {
+      try {
+        final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+        await android?.requestNotificationsPermission();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> requestExactAlarmsPermission() async {
+    if (!_initialized || !Platform.isAndroid) return;
+    try {
+      final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      await android?.requestExactAlarmsPermission();
     } catch (_) {}
   }
 
@@ -112,58 +163,129 @@ class NotificationService {
     } catch (_) {}
   }
 
-  Future<void> cancelEventReminder(String eventId) async {
-    if (!_initialized || !Platform.isAndroid) return;
-    try {
-      await _plugin.cancel(stableEventId(eventId));
-    } catch (_) {}
+  Future<void> schedulePomodoroEnd(DateTime endAt, String title) {
+    return _enqueue(() async {
+      if (!_initialized || !Platform.isAndroid) return;
+      if (!endAt.isAfter(DateTime.now())) return;
+      final scheduled = tz.TZDateTime.from(endAt, tz.local);
+      const details = NotificationDetails(
+        android: AndroidNotificationDetails(
+          _focusChannelId,
+          'Tempo Focus Alerts',
+          channelDescription: 'Focus timer completions and instant alerts',
+          importance: Importance.high,
+          priority: Priority.high,
+        ),
+      );
+      try {
+        await _plugin.zonedSchedule(
+          _pomoEndId,
+          'Focus session complete',
+          '$title finished! Time for a break.',
+          scheduled,
+          details,
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+        );
+      } catch (_) {
+        try {
+          await _plugin.zonedSchedule(
+            _pomoEndId,
+            'Focus session complete',
+            '$title finished! Time for a break.',
+            scheduled,
+            details,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+          );
+        } catch (_) {}
+      }
+    });
   }
 
-  Future<void> cancelAll() async {
-    if (!_initialized) return;
-    try {
-      await _plugin.cancelAll();
-    } catch (_) {}
+  Future<void> cancelPomodoroEnd() {
+    return _enqueue(() async {
+      if (!_initialized || !Platform.isAndroid) return;
+      try {
+        await _plugin.cancel(_pomoEndId);
+      } catch (_) {}
+    });
   }
 
-  Future<void> syncEventReminders(List<TempoEvent> events, {int minutesBefore = 10}) async {
-    if (!_initialized || !Platform.isAndroid) return;
-    final now = DateTime.now();
-    final horizon = now.add(const Duration(days: 7));
-    final upcoming = events
-        .where((ev) => !ev.deleted)
-        .where((ev) {
-          final fireAt = ev.startAt.toLocal().subtract(Duration(minutes: minutesBefore));
-          return fireAt.isAfter(now) && fireAt.isBefore(horizon);
-        })
-        .toList()
-      ..sort((a, b) => a.startAt.compareTo(b.startAt));
+  Future<void> cancelEventReminder(String eventId) {
+    return _enqueue(() async {
+      if (!_initialized || !Platform.isAndroid) return;
+      try {
+        await _plugin.cancel(stableEventId(eventId));
+      } catch (_) {}
+    });
+  }
 
-    final capped = upcoming.take(64).toList();
-    final desiredIds = capped.map((e) => stableEventId(e.id)).toSet();
+  Future<void> cancelAll() {
+    _syncGen++;
+    return _enqueue(() async {
+      if (!_initialized) return;
+      try {
+        await _plugin.cancelAll();
+      } catch (_) {}
+    });
+  }
 
-    try {
-      final pending = await _plugin.pendingNotificationRequests();
-      for (final req in pending) {
-        if (req.id <= 0x3fffffff && !desiredIds.contains(req.id)) {
-          await _plugin.cancel(req.id);
+  Future<void> syncEventReminders(List<TempoEvent> events, {int minutesBefore = 10}) {
+    final gen = ++_syncGen;
+    return _enqueue(() async {
+      if (!_initialized || !Platform.isAndroid) return;
+      if (gen != _syncGen) return;
+
+      final now = DateTime.now();
+      final horizon = now.add(const Duration(days: _horizonDays));
+      final expanded = <({TempoEvent occ, String key})>[];
+
+      for (final ev in events) {
+        if (ev.deleted) continue;
+        final occs = ev.expandOccurrences(now, horizon.add(Duration(minutes: minutesBefore)), maxCount: 64);
+        for (final occ in occs) {
+          final fireAt = occ.startAt.toLocal().subtract(Duration(minutes: minutesBefore));
+          if (fireAt.isAfter(now) && fireAt.isBefore(horizon)) {
+            final key = ev.recurrence.trim().toLowerCase() == 'none' ? ev.id : '${ev.id}:${occ.startAt.toIso8601String()}';
+            expanded.add((occ: occ, key: key));
+          }
         }
       }
-    } catch (_) {}
+      expanded.sort((a, b) => a.occ.startAt.compareTo(b.occ.startAt));
 
-    for (final ev in capped) {
-      await scheduleEventReminder(ev, minutesBefore: minutesBefore);
-    }
+      final capped = expanded.take(64).toList();
+      final desiredIds = capped.map((e) => stableEventId(e.key)).toSet();
+
+      try {
+        final pending = await _plugin.pendingNotificationRequests();
+        if (gen != _syncGen) return;
+        for (final req in pending) {
+          if (gen != _syncGen) return;
+          if (req.id >= 0 && req.id <= _maxEventId && !desiredIds.contains(req.id)) {
+            await _plugin.cancel(req.id);
+          }
+        }
+      } catch (_) {}
+
+      for (final item in capped) {
+        if (gen != _syncGen) return;
+        await _scheduleOccurrence(item.occ, item.key, minutesBefore: minutesBefore, expectedGen: gen);
+      }
+    });
   }
 
-  Future<void> scheduleEventReminder(TempoEvent ev, {int minutesBefore = 10}) async {
-    if (!_initialized || ev.deleted || !Platform.isAndroid) return;
+  Future<void> _scheduleOccurrence(TempoEvent ev, String key, {int minutesBefore = 10, int? expectedGen}) async {
+    if (!_initialized || !Platform.isAndroid) return;
+    if (expectedGen != null && expectedGen != _syncGen) return;
     final fireAt = ev.startAt.toLocal().subtract(Duration(minutes: minutesBefore));
     final now = DateTime.now();
-    if (fireAt.isBefore(now) || fireAt.isAfter(now.add(const Duration(days: 7)))) return;
+    if (!fireAt.isAfter(now) || !fireAt.isBefore(now.add(const Duration(days: _horizonDays)))) {
+      return;
+    }
 
     final scheduled = tz.TZDateTime.from(fireAt, tz.local);
-    final id = stableEventId(ev.id);
+    final id = stableEventId(key);
     const details = NotificationDetails(
       android: AndroidNotificationDetails(
         _eventChannelId,
@@ -185,6 +307,7 @@ class NotificationService {
         uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
       );
     } catch (_) {
+      if (expectedGen != null && expectedGen != _syncGen) return;
       try {
         await _plugin.zonedSchedule(
           id,
