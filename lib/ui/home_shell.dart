@@ -2938,16 +2938,6 @@ class _EventDialogState extends State<_EventDialog> {
               onChanged: (v) => setState(() => _recurrence = v ?? 'none'),
             ),
             const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              value: _recurrence,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Recurrence'),
-              items: [
-                for (final r in recurrences) DropdownMenuItem(value: r, child: Text(_cap(r))),
-              ],
-              onChanged: (v) => setState(() => _recurrence = v ?? 'none'),
-            ),
-            const SizedBox(height: 8),
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Start'),
