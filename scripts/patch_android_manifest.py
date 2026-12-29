@@ -31,12 +31,7 @@ g = pathlib.Path("android/app/build.gradle")
 if g.exists():
     gt = g.read_text(encoding="utf-8")
     if "coreLibraryDesugaringEnabled" not in gt:
-        gt = gt.replace("compileOptions {", "compileOptions {
-        coreLibraryDesugaringEnabled true", 1)
-        gt += "
-dependencies {
-    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.3"
-}
-"
+        gt = gt.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true", 1)
+        gt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.3"\n}\n'
         g.write_text(gt, encoding="utf-8")
         print("Patched android/app/build.gradle for desugaring")
