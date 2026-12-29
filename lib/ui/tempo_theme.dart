@@ -37,12 +37,14 @@ class TempoCategory {
 }
 
 /// Persisted store for user-defined categories, preset colors, and per-event color overrides.
+/// Scoped per account (`userId`) so signing out / switching accounts never leaks color overrides.
 class TempoColorStore extends ChangeNotifier {
   TempoColorStore._();
   static final TempoColorStore instance = TempoColorStore._();
 
-  static const _catsPrefsKey = 'tempo_categories_v4';
-  static const _eventColorsPrefsKey = 'tempo_event_colors_v4';
+  static const _catsPrefsPrefix = 'tempo_categories_v4';
+  static const _eventColorsPrefsPrefix = 'tempo_event_colors_v4';
+  static final _strictHexRe = RegExp(r'^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$');
 
   static const List<TempoCategory> defaultPresets = [
     TempoCategory(id: 'focus', label: 'Focus', colorValue: 0xFF8B5CF6),
@@ -52,6 +54,7 @@ class TempoColorStore extends ChangeNotifier {
     TempoCategory(id: 'personal', label: 'Personal', colorValue: 0xFF10B981),
   ];
 
+  String _scopeKey = 'local';
   List<TempoCategory> _categories = List<TempoCategory>.from(defaultPresets);
   Map<String, int> _eventColors = {};
   bool _loaded = false;
@@ -59,10 +62,17 @@ class TempoColorStore extends ChangeNotifier {
   List<TempoCategory> get categories => List.unmodifiable(_categories);
   Map<String, int> get eventColors => Map.unmodifiable(_eventColors);
   bool get isLoaded => _loaded;
+  String get scopeKey => _scopeKey;
 
-  /// Loads saved categories and event color overrides from SharedPreferences.
-  Future<void> load({bool force = false}) async {
-    if (_loaded && !force) return;
+  String get _catsPrefsKey => _scopeKey == 'local' ? _catsPrefsPrefix : '${_catsPrefsPrefix}_$_scopeKey';
+  String get _eventColorsPrefsKey =>
+      _scopeKey == 'local' ? _eventColorsPrefsPrefix : '${_eventColorsPrefsPrefix}_$_scopeKey';
+
+  /// Loads saved categories and event color overrides from SharedPreferences for [userId].
+  Future<void> load({bool force = false, String? userId}) async {
+    final nextScope = (userId == null || userId.trim().isEmpty) ? 'local' : userId.trim();
+    if (_loaded && !force && nextScope == _scopeKey) return;
+    _scopeKey = nextScope;
     try {
       final prefs = await SharedPreferences.getInstance();
       final rawCats = prefs.getString(_catsPrefsKey);
@@ -106,6 +116,7 @@ class TempoColorStore extends ChangeNotifier {
 
   /// Resets in-memory state for unit tests.
   void resetInMemoryForTest() {
+    _scopeKey = 'local';
     _categories = List<TempoCategory>.from(defaultPresets);
     _eventColors = {};
     _loaded = false;
@@ -168,11 +179,19 @@ class TempoColorStore extends ChangeNotifier {
 
   Future<void> setEventColor(String eventId, Color? color) async {
     if (color == null) {
+      if (!_eventColors.containsKey(eventId)) return;
       _eventColors = Map<String, int>.from(_eventColors)..remove(eventId);
     } else {
       _eventColors = Map<String, int>.from(_eventColors)
         ..[eventId] = 0xFF000000 | (color.value & 0x00FFFFFF);
     }
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> pruneDeletedEvent(String eventId) async {
+    if (!_eventColors.containsKey(eventId)) return;
+    _eventColors = Map<String, int>.from(_eventColors)..remove(eventId);
     notifyListeners();
     await _persist();
   }
@@ -204,17 +223,23 @@ class TempoColorStore extends ChangeNotifier {
   }
 
   Color colorForEvent(TempoEvent e) {
+    if (e.colorHex != null && e.colorHex!.isNotEmpty) {
+      final synced = parseHexColor(e.colorHex!);
+      if (synced != null) return synced;
+    }
     final override = _eventColors[e.id];
     if (override != null) return Color(override);
     return colorForCategory(e.category);
   }
 
+  /// Strictly parses `#RGB`, `RGB`, `#RRGGBB`, or `RRGGBB`. Rejects signs (`+12345`) or invalid chars.
   static Color? parseHexColor(String raw) {
-    var hex = raw.trim().replaceAll('#', '');
+    final m = _strictHexRe.firstMatch(raw.trim());
+    if (m == null) return null;
+    var hex = m.group(1)!;
     if (hex.length == 3) {
       hex = hex.split('').map((ch) => '$ch$ch').join();
     }
-    if (hex.length != 6) return null;
     final parsed = int.tryParse(hex, radix: 16);
     if (parsed == null) return null;
     return Color(0xFF000000 | parsed);
@@ -249,6 +274,13 @@ class TempoColors {
   static const slate800 = Color(0xFF1E293B);
   static const slate900 = Color(0xFF0F172A);
   static const slate950 = Color(0xFF020617);
+
+  // Layered dark surfaces & ultra-subtle hairlines (Notion/Amie/Google M3 Dark)
+  static const darkCanvas = Color(0xFF0B1120);
+  static const darkSidebar = Color(0xFF0F172A);
+  static const darkCard = Color(0xFF162033);
+  static const darkGridLine = Color(0x10FFFFFF);
+  static const lightGridLine = Color(0x100F172A);
 
   // Semantic accents
   static const emerald50 = Color(0xFFECFDF5);
@@ -359,16 +391,18 @@ class CalendarGridHelper {
     return DateTime(d.year, d.month, d.day - diff);
   }
 
-  /// Expands [events] (including `daily` and `weekly` recurrences) onto [day].
+  /// Expands [events] (including `daily`, `weekly`, and multi-day/overnight spans) onto [day].
   static List<EventOccurrence> occurrencesForDay(
     List<TempoEvent> events,
     DateTime day, {
     Set<String>? hiddenCategories,
   }) {
     final target = startOfDay(day);
+    final nextDay = DateTime(target.year, target.month, target.day + 1);
     final out = <EventOccurrence>[];
 
     for (final e in events) {
+      if (e.deleted) continue;
       if (hiddenCategories != null &&
           hiddenCategories.contains(e.category.trim().toLowerCase())) {
         continue;
@@ -379,9 +413,21 @@ class CalendarGridHelper {
       final rec = e.recurrence.trim().toLowerCase();
       final dur = en.difference(s);
       final safeDur = dur.inMinutes < 1 ? const Duration(minutes: 30) : dur;
+      final safeEnd = s.add(safeDur);
 
       if (rec == 'daily') {
         if (!target.isBefore(eventDay)) {
+          final occStart = DateTime(target.year, target.month, target.day, s.hour, s.minute);
+          out.add(EventOccurrence(
+            event: e,
+            startLocal: occStart,
+            endLocal: occStart.add(safeDur),
+            day: target,
+          ));
+        }
+      } else if (rec == 'weekdays') {
+        final isWeekend = target.weekday == DateTime.saturday || target.weekday == DateTime.sunday;
+        if (!target.isBefore(eventDay) && !isWeekend) {
           final occStart = DateTime(target.year, target.month, target.day, s.hour, s.minute);
           out.add(EventOccurrence(
             event: e,
@@ -400,12 +446,27 @@ class CalendarGridHelper {
             day: target,
           ));
         }
-      } else {
-        if (isSameDay(eventDay, target)) {
+      } else if (rec == 'monthly') {
+        final lastDay = DateTime(target.year, target.month + 1, 0).day;
+        final desiredDay = eventDay.day.clamp(1, lastDay);
+        if (!target.isBefore(eventDay) && target.day == desiredDay) {
+          final occStart = DateTime(target.year, target.month, target.day, s.hour, s.minute);
           out.add(EventOccurrence(
             event: e,
-            startLocal: s,
-            endLocal: en.isAfter(s) ? en : s.add(const Duration(minutes: 30)),
+            startLocal: occStart,
+            endLocal: occStart.add(safeDur),
+            day: target,
+          ));
+        }
+      } else {
+        // Overlap check supports single-day, overnight, and multi-day events cleanly
+        if (s.isBefore(nextDay) && safeEnd.isAfter(target)) {
+          final clippedStart = s.isBefore(target) ? target : s;
+          final clippedEnd = safeEnd.isAfter(nextDay) ? nextDay : safeEnd;
+          out.add(EventOccurrence(
+            event: e,
+            startLocal: clippedStart,
+            endLocal: clippedEnd.isAfter(clippedStart) ? clippedEnd : clippedStart.add(const Duration(minutes: 30)),
             day: target,
           ));
         }
@@ -476,6 +537,74 @@ class CalendarGridHelper {
     flushCluster();
     return result;
   }
+
+  /// Returns the next 15-minute aligned DateTime from [now].
+  static DateTime nextQuarterHour(DateTime now) {
+    final totalMins = now.hour * 60 + now.minute;
+    final nextMins = ((totalMins ~/ 15) + 1) * 15;
+    final dayStart = DateTime(now.year, now.month, now.day);
+    return dayStart.add(Duration(minutes: nextMins));
+  }
+
+  /// Snaps [minutes] to the nearest [step]-minute boundary within [0, 24*60 - minDuration].
+  static int snapMinutes(double minutes, {int step = 15, int minVal = 0, int maxVal = 24 * 60 - 15}) {
+    final snapped = ((minutes / step).round() * step);
+    return snapped.clamp(minVal, maxVal);
+  }
+
+  /// Finds the currently active or next upcoming occurrence today relative to [nowLocal].
+  static NextUpInfo? findNextUp(
+    List<TempoEvent> events,
+    DateTime nowLocal, {
+    Set<String>? hiddenCategories,
+  }) {
+    final todayOccs = occurrencesForDay(events, nowLocal, hiddenCategories: hiddenCategories);
+    EventOccurrence? active;
+    EventOccurrence? upcoming;
+    for (final occ in todayOccs) {
+      if (!nowLocal.isBefore(occ.startLocal) && nowLocal.isBefore(occ.endLocal)) {
+        active = occ;
+        break;
+      }
+      if (occ.startLocal.isAfter(nowLocal)) {
+        upcoming ??= occ;
+      }
+    }
+    if (active != null) {
+      final minsLeft = active.endLocal.difference(nowLocal).inMinutes.clamp(1, 1440);
+      return NextUpInfo(occurrence: active, isNow: true, minutesDelta: minsLeft);
+    }
+    if (upcoming != null) {
+      final minsUntil = upcoming.startLocal.difference(nowLocal).inMinutes.clamp(1, 1440);
+      if (minsUntil <= 12 * 60) {
+        return NextUpInfo(occurrence: upcoming, isNow: false, minutesDelta: minsUntil);
+      }
+    }
+    return null;
+  }
+}
+
+/// Active or upcoming event summary for the top-bar "Next Up" countdown pill.
+class NextUpInfo {
+  final EventOccurrence occurrence;
+  final bool isNow;
+  final int minutesDelta;
+
+  const NextUpInfo({
+    required this.occurrence,
+    required this.isNow,
+    required this.minutesDelta,
+  });
+
+  String get badgeText {
+    String fmt(int m) {
+      if (m < 60) return '${m}m';
+      final h = m ~/ 60;
+      final rem = m % 60;
+      return rem == 0 ? '${h}h' : '${h}h ${rem}m';
+    }
+    return isNow ? '${fmt(minutesDelta)} left' : 'in ${fmt(minutesDelta)}';
+  }
 }
 
 ThemeData buildTempoLightTheme() {
@@ -504,15 +633,15 @@ ThemeData buildTempoDarkTheme() {
   return ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
-    scaffoldBackgroundColor: TempoColors.slate950,
+    scaffoldBackgroundColor: TempoColors.darkCanvas,
     colorScheme: ColorScheme.fromSeed(
       seedColor: TempoColors.indigo500,
       brightness: Brightness.dark,
-      surface: TempoColors.slate900,
+      surface: TempoColors.darkCard,
     ),
     dividerColor: TempoColors.slate800,
     cardTheme: CardTheme(
-      color: TempoColors.slate900,
+      color: TempoColors.darkCard,
       elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),

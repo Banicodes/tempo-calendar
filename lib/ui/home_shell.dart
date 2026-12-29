@@ -12,9 +12,13 @@ import '../models/models.dart';
 import '../services/auth_sync_service.dart';
 import '../services/notification_service.dart';
 import '../services/report_engine.dart';
+import '../services/quick_add_parser.dart';
+import '../services/ics_codec.dart';
+import '../services/schedule_analyzer.dart';
+import 'tempo_inspector_and_search.dart';
 import 'tempo_theme.dart';
 
-enum TempoView { day, week, month, agenda, focus, reports }
+enum TempoView { day, threeDay, week, month, agenda, focus, reports }
 
 class HomeShell extends StatefulWidget {
   final AuthSyncService service;
@@ -39,17 +43,41 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   static const _pomoEndKey = 'tempo_pomo_v4_end_ms';
   static const _pomoSecsKey = 'tempo_pomo_v4_secs_left';
   static const _pomoTitleKey = 'tempo_pomo_v4_title';
+  static const _pomoTotalKey = 'tempo_pomo_v4_total_secs';
   static const _hourHeight = 58.0;
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final ScrollController _gridScroll = ScrollController(initialScrollOffset: 7.5 * _hourHeight);
 
   TempoView _view = TempoView.week;
+  bool _initializedView = false;
   DateTime _selectedDate = CalendarGridHelper.startOfDay(DateTime.now());
   DateTime _miniMonth = DateTime(DateTime.now().year, DateTime.now().month, 1);
   bool _sidebarOpen = true;
   bool _showCompletedTasks = true;
   final Set<String> _hiddenCategories = {};
+  String? _inspectedEventId;
+  Timer? _clockTimer;
+  DateTime? _dragHoverDay;
+  int? _dragHoverMinutes;
+  String? _resizingEventId;
+  DateTime? _resizingDay;
+  double? _resizingEndMinutes;
+  bool _searchOpen = false;
+  int _defaultDurationMins = 30;
+  bool _showFreeSlots = false;
+  String _taskFilter = 'all'; // 'all' | 'open' | 'p1' | 'done'
+  DateTime? _paintDay;
+  double? _paintAnchorMins;
+  double? _paintCurrentMins;
+
+  DateTime _smartDefaultStart() {
+    final now = DateTime.now();
+    if (CalendarGridHelper.isSameDay(_selectedDate, now)) {
+      return CalendarGridHelper.nextQuarterHour(now);
+    }
+    return DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 9, 0);
+  }
 
   // Inline sidebar quick-add task controls (matching tempo-calendar.html)
   final _quickTaskCtrl = TextEditingController();
@@ -78,12 +106,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     TempoColorStore.instance.addListener(_onColorsChanged);
     unawaited(TempoColorStore.instance.load());
     unawaited(_restorePomodoroState());
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     TempoColorStore.instance.removeListener(_onColorsChanged);
     WidgetsBinding.instance.removeObserver(this);
+    _clockTimer?.cancel();
     _pomoTimer?.cancel();
     _gridScroll.dispose();
     _quickTaskCtrl.dispose();
@@ -116,6 +148,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       final endMs = prefs.getInt(_pomoEndKey);
       final savedSecs = prefs.getInt(_pomoSecsKey);
+      final savedTotal = prefs.getInt(_pomoTotalKey);
+      if (savedTotal != null && savedTotal >= 60 && savedTotal <= 240 * 60) {
+        _pomoTotalSecs = savedTotal;
+      }
 
       if (endMs != null) {
         final endAt = DateTime.fromMillisecondsSinceEpoch(endMs);
@@ -155,6 +191,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_pomoTitleKey, _focusTitle.text.trim());
+      await prefs.setInt(_pomoTotalKey, _pomoTotalSecs);
       if (_running && _pomoEndTime != null) {
         await prefs.setInt(_pomoEndKey, _pomoEndTime!.millisecondsSinceEpoch);
         await prefs.remove(_pomoSecsKey);
@@ -170,6 +207,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_pomoEndKey);
       await prefs.remove(_pomoSecsKey);
+      await prefs.remove(_pomoTotalKey);
     } catch (_) {}
   }
 
@@ -287,6 +325,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     unawaited(NotificationService.instance.schedulePomodoroEnd(_pomoEndTime!, task.title));
   }
 
+  void _startFocusForEvent(TempoEvent ev) {
+    _pomoTimer?.cancel();
+    final mins = ev.endAt.difference(ev.startAt).inMinutes.clamp(5, 180);
+    _focusTitle.text = ev.title;
+    setState(() {
+      _pomoTotalSecs = mins * 60;
+      _secondsLeft = mins * 60;
+      _pomoEndTime = DateTime.now().add(Duration(seconds: _secondsLeft));
+      _running = true;
+      _view = TempoView.focus;
+    });
+    _startTicker();
+    unawaited(_persistPomodoroState());
+    unawaited(NotificationService.instance.schedulePomodoroEnd(_pomoEndTime!, ev.title));
+  }
+
   String _formatTimer(int secs) {
     final m = (secs ~/ 60).toString().padLeft(2, '0');
     final s = (secs % 60).toString().padLeft(2, '0');
@@ -309,6 +363,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + dir, 1);
       } else if (_view == TempoView.week) {
         _selectedDate = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day + (7 * dir));
+      } else if (_view == TempoView.threeDay) {
+        _selectedDate = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day + (3 * dir));
       } else {
         _selectedDate = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day + dir);
       }
@@ -328,7 +384,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       return '${DateFormat('MMM d').format(mon)} – ${DateFormat('MMM d, yyyy').format(sun)}';
     }
+    if (_view == TempoView.threeDay) {
+      final start = CalendarGridHelper.startOfDay(_selectedDate);
+      final end = DateTime(start.year, start.month, start.day + 2);
+      if (start.month == end.month) {
+        return '${DateFormat('MMM d').format(start)} – ${DateFormat('d, yyyy').format(end)}';
+      }
+      return '${DateFormat('MMM d').format(start)} – ${DateFormat('MMM d, yyyy').format(end)}';
+    }
     return DateFormat('EEE, MMM d, yyyy').format(_selectedDate);
+  }
+
+  double _loggedHoursForDay(DateTime day) {
+    final key = formatYmd(day);
+    int mins = 0;
+    for (final l in widget.service.focusLogs) {
+      if (formatYmd(l.loggedDate) == key) mins += l.minutes;
+    }
+    return mins / 60.0;
   }
 
   double _loggedTodayHours() {
@@ -360,56 +433,141 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final width = MediaQuery.sizeOf(context).width;
     final wide = width >= 900;
+    if (!_initializedView) {
+      _initializedView = true;
+      _view = wide ? TempoView.week : TempoView.threeDay;
+    }
 
-    final surface = isDark ? TempoColors.slate900 : Colors.white;
-    final bg = isDark ? TempoColors.slate950 : TempoColors.slate50;
+    final surface = isDark ? TempoColors.darkSidebar : Colors.white;
+    final bg = isDark ? TempoColors.darkCanvas : TempoColors.slate50;
     final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
 
-    return AnimatedBuilder(
-      animation: widget.service,
-      builder: (_, __) {
-        return Scaffold(
-          key: _scaffoldKey,
-          backgroundColor: bg,
-          drawer: wide
-              ? null
-              : Drawer(
-                  width: 300,
-                  backgroundColor: surface,
-                  child: SafeArea(child: _buildSidebar(isDark, inDrawer: true)),
-                ),
-          body: SafeArea(
-            child: Column(
-              children: [
-                _buildTopHeader(isDark, wide, surface, border),
-                _buildColorKeyStrip(isDark, surface, border),
-                Expanded(
-                  child: Row(
-                    children: [
-                      if (wide && _sidebarOpen)
-                        Container(
-                          width: 276,
-                          decoration: BoxDecoration(
-                            color: surface,
-                            border: Border(right: BorderSide(color: border)),
-                          ),
-                          child: _buildSidebar(isDark),
-                        ),
-                      Expanded(
-                        child: Container(
-                          color: isDark ? TempoColors.slate950 : Colors.white,
-                          child: _buildMainCanvas(isDark, wide),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+    void runIfNotTyping(VoidCallback action) {
+      final focused = FocusManager.instance.primaryFocus?.context?.widget;
+      if (focused is EditableText || _searchOpen) return;
+      action();
+    }
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openQuickSearch,
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openQuickSearch,
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_inspectedEventId != null) setState(() => _inspectedEventId = null);
+        },
+        const SingleActivator(LogicalKeyboardKey.keyT): () => runIfNotTyping(_goToday),
+        const SingleActivator(LogicalKeyboardKey.keyD): () => runIfNotTyping(() => setState(() => _view = TempoView.day)),
+        const SingleActivator(LogicalKeyboardKey.digit3): () => runIfNotTyping(() => setState(() => _view = TempoView.threeDay)),
+        const SingleActivator(LogicalKeyboardKey.keyW): () => runIfNotTyping(() => setState(() => _view = TempoView.week)),
+        const SingleActivator(LogicalKeyboardKey.keyM): () => runIfNotTyping(() => setState(() => _view = TempoView.month)),
+        const SingleActivator(LogicalKeyboardKey.keyA): () => runIfNotTyping(() => setState(() => _view = TempoView.agenda)),
+        const SingleActivator(LogicalKeyboardKey.keyF): () => runIfNotTyping(() => setState(() => _view = TempoView.focus)),
+        const SingleActivator(LogicalKeyboardKey.keyR): () => runIfNotTyping(() => setState(() => _view = TempoView.reports)),
+        const SingleActivator(LogicalKeyboardKey.keyC): () => runIfNotTyping(
+              () {
+                final st = _smartDefaultStart();
+                _openEventDialog(initialStart: st, initialEnd: st.add(Duration(minutes: _defaultDurationMins)));
+              },
             ),
-          ),
-          bottomNavigationBar: wide ? null : _buildMobileBottomBar(isDark, surface, border),
-        );
+        const SingleActivator(LogicalKeyboardKey.slash): () => runIfNotTyping(_openQuickSearch),
       },
+      child: Focus(
+        autofocus: true,
+        child: AnimatedBuilder(
+          animation: widget.service,
+          builder: (_, __) {
+            TempoEvent? inspectedEvent;
+            if (_inspectedEventId != null) {
+              for (final ev in widget.service.events) {
+                if (ev.id == _inspectedEventId) {
+                  inspectedEvent = ev;
+                  break;
+                }
+              }
+            }
+
+            return Scaffold(
+              key: _scaffoldKey,
+              backgroundColor: bg,
+              drawer: wide
+                  ? null
+                  : Drawer(
+                      width: 300,
+                      backgroundColor: surface,
+                      child: SafeArea(child: _buildSidebar(isDark, inDrawer: true)),
+                    ),
+              body: SafeArea(
+                child: Column(
+                  children: [
+                    _buildTopHeader(isDark, wide, surface, border),
+                    _buildColorKeyStrip(isDark, wide, surface, border),
+                    if (!wide && (_view == TempoView.day || _view == TempoView.threeDay || _view == TempoView.week))
+                      _buildMobileDraggableTaskTray(isDark, surface, border),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          if (wide && _sidebarOpen)
+                            Container(
+                              width: 276,
+                              decoration: BoxDecoration(
+                                color: surface,
+                                border: Border(right: BorderSide(color: border)),
+                              ),
+                              child: _buildSidebar(isDark),
+                            ),
+                          Expanded(
+                            child: Container(
+                              color: isDark ? TempoColors.darkCanvas : Colors.white,
+                              child: _buildMainCanvas(isDark, wide),
+                            ),
+                          ),
+                          if (wide && inspectedEvent != null)
+                            TempoEventInspectorPanel(
+                              event: inspectedEvent,
+                              service: widget.service,
+                              isDark: isDark,
+                              onClose: () => setState(() => _inspectedEventId = null),
+                              onDelete: () {
+                                final target = inspectedEvent!;
+                                setState(() => _inspectedEventId = null);
+                                _deleteEventWithUndo(target);
+                              },
+                              onStartFocus: _startFocusForEvent,
+                              onDuplicateEvent: (ev) async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                final copyId = await widget.service.duplicateEvent(ev);
+                                if (!mounted) return;
+                                setState(() => _inspectedEventId = copyId);
+                                messenger.showSnackBar(SnackBar(content: Text('Duplicated "${ev.title}"')));
+                              },
+                              onSplitEvent: (ev, breakMins) async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                final newId = await widget.service.splitEvent(ev, breakMins: breakMins);
+                                if (!mounted) return;
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      newId != null
+                                          ? 'Split into 2 sessions with ${breakMins}m break'
+                                          : 'Event must be at least 45m to split',
+                                    ),
+                                  ),
+                                );
+                              },
+                              onPickCustomColor: _pickCustomColorDialog,
+                              onOpenColorManager: _openCategoryColorManager,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              bottomNavigationBar: wide ? null : _buildMobileBottomBar(isDark, surface, border),
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -460,22 +618,21 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             onPressed: _goToday,
             style: OutlinedButton.styleFrom(
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: EdgeInsets.symmetric(horizontal: wide ? 10 : 7, vertical: 5),
-              minimumSize: const Size(0, 30),
+              padding: EdgeInsets.symmetric(horizontal: wide ? 10 : 6, vertical: 4),
+              minimumSize: const Size(0, 28),
               side: BorderSide(color: border),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
               foregroundColor: textPrimary,
-              textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+              textStyle: TextStyle(fontSize: wide ? 12 : 11, fontWeight: FontWeight.w500),
             ),
             child: const Text('Today'),
           ),
-          const SizedBox(width: 2),
           IconButton(
             tooltip: 'Previous',
             style: IconButton.styleFrom(
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              minimumSize: const Size(28, 28),
-              padding: const EdgeInsets.all(2),
+              minimumSize: Size(wide ? 28 : 24, 28),
+              padding: EdgeInsets.zero,
             ),
             icon: Icon(Icons.chevron_left, size: 18, color: textMuted),
             onPressed: () => _stepDate(-1),
@@ -484,8 +641,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             tooltip: 'Next',
             style: IconButton.styleFrom(
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              minimumSize: const Size(28, 28),
-              padding: const EdgeInsets.all(2),
+              minimumSize: Size(wide ? 28 : 24, 28),
+              padding: EdgeInsets.zero,
             ),
             icon: Icon(Icons.chevron_right, size: 18, color: textMuted),
             onPressed: () => _stepDate(1),
@@ -505,6 +662,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _viewTabBtn(TempoView.day, 'Day', isDark),
+                  _viewTabBtn(TempoView.threeDay, '3-Day', isDark),
                   _viewTabBtn(TempoView.week, 'Week', isDark),
                   _viewTabBtn(TempoView.month, 'Month', isDark),
                   _viewTabBtn(TempoView.agenda, 'Agenda', isDark),
@@ -550,6 +708,52 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             ),
             const SizedBox(width: 6),
           ],
+          IconButton(
+            tooltip: _showFreeSlots ? 'Hide Free Slots' : 'Show Free Slots',
+            style: IconButton.styleFrom(
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              minimumSize: Size(wide ? 32 : 28, 28),
+              padding: const EdgeInsets.all(2),
+            ),
+            icon: Icon(
+              _showFreeSlots ? Icons.event_available : Icons.event_available_outlined,
+              size: 18,
+              color: _showFreeSlots ? TempoColors.emerald500 : textMuted,
+            ),
+            onPressed: () => setState(() => _showFreeSlots = !_showFreeSlots),
+          ),
+          if (wide)
+            IconButton(
+              tooltip: 'Analyze Schedule',
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(32, 28),
+                padding: const EdgeInsets.all(2),
+              ),
+              icon: Icon(Icons.insights_outlined, size: 18, color: textMuted),
+              onPressed: _openScheduleAnalyzerDialog,
+            ),
+          if (wide)
+            IconButton(
+              tooltip: 'Daily Review & Shutdown',
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(32, 28),
+                padding: const EdgeInsets.all(2),
+              ),
+              icon: Icon(Icons.nights_stay_outlined, size: 18, color: textMuted),
+              onPressed: _openDailyReviewDialog,
+            ),
+          IconButton(
+            tooltip: 'Search (Ctrl+K)',
+            style: IconButton.styleFrom(
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              minimumSize: Size(wide ? 32 : 28, 28),
+              padding: const EdgeInsets.all(2),
+            ),
+            icon: Icon(Icons.search, size: 18, color: textMuted),
+            onPressed: _openQuickSearch,
+          ),
           _buildSyncIconButton(isDark),
           if (widget.onToggleTheme != null)
             IconButton(
@@ -570,7 +774,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           FilledButton.icon(
             onPressed: _view == TempoView.reports
                 ? _openReportDialog
-                : () => _openEventDialog(initialStart: DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 10, 0)),
+                : () {
+                    final st = _smartDefaultStart();
+                    _openEventDialog(initialStart: st, initialEnd: st.add(Duration(minutes: _defaultDurationMins)));
+                  },
             icon: const Icon(Icons.add, size: 15),
             label: Text(wide ? (_view == TempoView.reports ? 'Report' : 'New') : 'New'),
             style: FilledButton.styleFrom(
@@ -661,10 +868,100 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   // ---------- Color Key & Utility Strip (matching HTML strip) ----------
 
-  Widget _buildColorKeyStrip(bool isDark, Color surface, Color border) {
+  /// Mobile quick-drag task tray so users on phones can freely drag tasks onto any 15-min slot.
+  Widget _buildMobileDraggableTaskTray(bool isDark, Color surface, Color border) {
+    final openTasks = widget.service.tasks.where((t) => !t.done).toList();
+    if (openTasks.isEmpty) return const SizedBox.shrink();
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        color: surface,
+        border: Border(bottom: BorderSide(color: border)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.drag_indicator, size: 14, color: TempoColors.indigo500),
+          const SizedBox(width: 4),
+          Text(
+            'Drag task:',
+            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: openTasks.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, i) {
+                final t = openTasks[i];
+                final chip = Container(
+                  margin: const EdgeInsets.symmetric(vertical: 5),
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: TempoColors.forCategory(t.category).withOpacity(isDark ? 0.24 : 0.12),
+                    borderRadius: BorderRadius.circular(99),
+                    border: Border.all(color: TempoColors.forCategory(t.category).withOpacity(0.55)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.drag_indicator, size: 12, color: TempoColors.forCategory(t.category)),
+                      const SizedBox(width: 3),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 130),
+                        child: Text(
+                          '${t.title} · ${t.durationMins}m',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: isDark ? Colors.white : TempoColors.slate800),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+                return Draggable<TempoTask>(
+                  data: t,
+                  dragAnchorStrategy: pointerDragAnchorStrategy,
+                  feedback: Material(
+                    elevation: 6,
+                    borderRadius: BorderRadius.circular(99),
+                    color: isDark ? TempoColors.darkCard : Colors.white,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.drag_indicator, size: 13, color: TempoColors.indigo500),
+                          const SizedBox(width: 4),
+                          Text(
+                            '${t.title} (${t.durationMins}m)',
+                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: isDark ? Colors.white : TempoColors.slate900),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  childWhenDragging: Opacity(opacity: 0.35, child: chip),
+                  child: chip,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildColorKeyStrip(bool isDark, bool wide, Color surface, Color border) {
     final cats = _allCategories();
     final loggedHrs = _loggedTodayHours();
     final tzName = NotificationService.instance.localTzName;
+    final nextUp = CalendarGridHelper.findNextUp(
+      widget.service.events,
+      DateTime.now(),
+      hiddenCategories: _hiddenCategories,
+    );
 
     return Container(
       height: 36,
@@ -765,6 +1062,64 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
+          if (nextUp != null) ...[
+            InkWell(
+              onTap: () {
+                final ev = nextUp.occurrence.event;
+                setState(() {
+                  _selectedDate = CalendarGridHelper.startOfDay(nextUp.occurrence.startLocal);
+                  if (_view == TempoView.focus || _view == TempoView.reports) {
+                    _view = wide ? TempoView.week : TempoView.threeDay;
+                  }
+                  if (wide) _inspectedEventId = ev.id;
+                });
+                if (!wide) _openEventDialog(existing: ev);
+              },
+              borderRadius: BorderRadius.circular(99),
+              child: Container(
+                constraints: BoxConstraints(maxWidth: wide ? 230 : 148),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: nextUp.isNow
+                      ? (isDark ? TempoColors.indigo950 : TempoColors.indigo50)
+                      : (isDark ? TempoColors.darkCard : TempoColors.slate100),
+                  borderRadius: BorderRadius.circular(99),
+                  border: Border.all(
+                    color: nextUp.isNow
+                        ? TempoColors.indigo500.withOpacity(0.55)
+                        : border,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: nextUp.isNow ? TempoColors.emerald500 : TempoColors.forEvent(nextUp.occurrence.event),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        '${nextUp.occurrence.event.title} · ${nextUp.badgeText}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: isDark ? TempoColors.slate100 : TempoColors.slate800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(
@@ -925,24 +1280,51 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   ],
                 ),
                 const SizedBox(height: 6),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    for (final f in const [('all', 'All'), ('open', 'Open'), ('p1', 'P1'), ('done', 'Done')])
+                      ChoiceChip(
+                        label: Text(f.$2, style: const TextStyle(fontSize: 10)),
+                        selected: _taskFilter == f.$1,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        onSelected: (_) => setState(() => _taskFilter = f.$1),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 5),
                 Text(
-                  'Tap Play to focus or Calendar to time-block.',
+                  inDrawer ? 'Drag tasks from the top bar onto the calendar, or tap Calendar.' : 'Drag any task freely onto the calendar grid.',
                   style: TextStyle(fontSize: 10, color: textMuted),
                 ),
                 const SizedBox(height: 6),
                 Expanded(
-                  child: visibleTasks.isEmpty
-                      ? Center(
+                  child: Builder(
+                    builder: (_) {
+                      final filtered = visibleTasks.where((t) {
+                        if (_taskFilter == 'open') return !t.done;
+                        if (_taskFilter == 'done') return t.done;
+                        if (_taskFilter == 'p1') return t.priority == 'P1';
+                        return true;
+                      }).toList();
+                      if (filtered.isEmpty) {
+                        return Center(
                           child: Text(
-                            'No tasks yet',
+                            _taskFilter == 'all' ? 'No tasks yet' : 'No matching tasks',
                             style: TextStyle(fontSize: 11, color: textMuted),
                           ),
-                        )
-                      : ListView.separated(
-                          itemCount: visibleTasks.length,
-                          separatorBuilder: (_, __) => const SizedBox(height: 5),
-                          itemBuilder: (_, i) => _buildSidebarTaskTile(visibleTasks[i], isDark, inDrawer: inDrawer),
-                        ),
+                        );
+                      }
+                      return ListView.separated(
+                        itemCount: filtered.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 5),
+                        itemBuilder: (_, i) => _buildSidebarTaskTile(filtered[i], isDark, inDrawer: inDrawer),
+                      );
+                    },
+                  ),
                 ),
               ],
             ),
@@ -1002,18 +1384,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
     final prioColor = TempoColors.forPriority(t.priority);
 
-    return InkWell(
+    final tile = InkWell(
       onTap: () => _openTaskDialog(existing: t),
       borderRadius: BorderRadius.circular(8),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
         decoration: BoxDecoration(
-          color: isDark ? TempoColors.slate950.withOpacity(0.5) : TempoColors.slate50,
+          color: isDark ? TempoColors.darkCard : TempoColors.slate50,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: border),
         ),
         child: Row(
           children: [
+            if (!inDrawer)
+              Padding(
+                padding: const EdgeInsets.only(right: 2),
+                child: Icon(Icons.drag_indicator, size: 14, color: isDark ? TempoColors.slate500 : TempoColors.slate400),
+              ),
             SizedBox(
               width: 22,
               height: 22,
@@ -1095,7 +1482,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap, minimumSize: const Size(24, 24), padding: EdgeInsets.zero),
               icon: Icon(Icons.calendar_month_outlined, size: 14, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
               onPressed: () {
-                final start = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 10, 0);
+                final start = widget.service.findNextFreeSlot(_selectedDate, durationMins: t.durationMins);
+                if (inDrawer) Navigator.pop(context);
                 _openEventDialog(
                   prefillTitle: t.title,
                   initialStart: start,
@@ -1114,6 +1502,42 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ],
         ),
       ),
+    );
+
+    if (inDrawer) return tile;
+    return Draggable<TempoTask>(
+      data: t,
+      dragAnchorStrategy: pointerDragAnchorStrategy,
+      feedback: Material(
+        elevation: 6,
+        borderRadius: BorderRadius.circular(8),
+        color: isDark ? TempoColors.darkCard : Colors.white,
+        child: Container(
+          width: 210,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: TempoColors.indigo500, width: 1.4),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.drag_indicator, size: 14, color: TempoColors.indigo500),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${t.title} · ${t.durationMins}m',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: isDark ? Colors.white : TempoColors.slate900),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      childWhenDragging: Opacity(opacity: 0.4, child: tile),
+      child: tile,
     );
   }
 
@@ -1313,7 +1737,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     Row(
                       children: [
                         Text(
-                          e.key[0].toUpperCase() + e.key.substring(1),
+                          TempoColorStore.instance.labelForCategory(e.key),
                           style: TextStyle(fontSize: 10.5, color: isDark ? TempoColors.slate300 : TempoColors.slate600),
                         ),
                         const Spacer(),
@@ -1347,6 +1771,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     switch (_view) {
       case TempoView.week:
         return _buildTimeGridView(isDark, daysCount: 7, wide: wide);
+      case TempoView.threeDay:
+        return _buildTimeGridView(isDark, daysCount: 3, wide: wide);
       case TempoView.day:
         return _buildTimeGridView(isDark, daysCount: 1, wide: wide);
       case TempoView.month:
@@ -1364,7 +1790,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildTimeGridView(bool isDark, {required int daysCount, required bool wide}) {
     final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
-    final subBorder = isDark ? TempoColors.slate800.withOpacity(0.45) : TempoColors.slate100;
+    final subBorder = isDark ? TempoColors.darkGridLine : TempoColors.lightGridLine;
     final textMuted = isDark ? TempoColors.slate400 : TempoColors.slate500;
     final today = CalendarGridHelper.startOfDay(DateTime.now());
     final now = DateTime.now();
@@ -1376,29 +1802,34 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     return Column(
       children: [
-        // Mobile compact view-mode pills (Day / Week / Month / Agenda)
+        // Mobile compact view-mode pills (1D / 3D / 7D / Month / Agenda)
         if (!wide)
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             decoration: BoxDecoration(border: Border(bottom: BorderSide(color: border))),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                _viewTabBtn(TempoView.day, 'Day', isDark),
-                const SizedBox(width: 4),
-                _viewTabBtn(TempoView.week, 'Week', isDark),
-                const SizedBox(width: 4),
-                _viewTabBtn(TempoView.month, 'Month', isDark),
-                const SizedBox(width: 4),
-                _viewTabBtn(TempoView.agenda, 'Agenda', isDark),
-              ],
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _viewTabBtn(TempoView.day, '1D', isDark),
+                  const SizedBox(width: 4),
+                  _viewTabBtn(TempoView.threeDay, '3D', isDark),
+                  const SizedBox(width: 4),
+                  _viewTabBtn(TempoView.week, '7D', isDark),
+                  const SizedBox(width: 4),
+                  _viewTabBtn(TempoView.month, 'Month', isDark),
+                  const SizedBox(width: 4),
+                  _viewTabBtn(TempoView.agenda, 'Agenda', isDark),
+                ],
+              ),
             ),
           ),
-        // Sticky Day Column Headers
+        // Sticky Day Column Headers + Sunsama-style daily planned/focused progress bars
         Container(
-          height: 50,
+          height: 64,
           decoration: BoxDecoration(
-            color: isDark ? TempoColors.slate900 : Colors.white,
+            color: isDark ? TempoColors.darkSidebar : Colors.white,
             border: Border(bottom: BorderSide(color: border)),
           ),
           child: Row(
@@ -1414,51 +1845,174 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ),
               for (final d in days)
                 Expanded(
-                  child: InkWell(
-                    onTap: () => setState(() {
-                      _selectedDate = d;
-                      if (daysCount == 7) _view = TempoView.day;
-                    }),
-                    child: Container(
-                      decoration: BoxDecoration(border: Border(left: BorderSide(color: border))),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            DateFormat('EEE').format(d).toUpperCase(),
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              color: CalendarGridHelper.isSameDay(d, today) ? TempoColors.indigo500 : textMuted,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Container(
-                            width: 24,
-                            height: 24,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: CalendarGridHelper.isSameDay(d, today) ? TempoColors.indigo600 : Colors.transparent,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Text(
-                              '${d.day}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: CalendarGridHelper.isSameDay(d, today)
-                                    ? Colors.white
-                                    : (isDark ? TempoColors.slate100 : TempoColors.slate800),
+                  child: Builder(
+                    builder: (_) {
+                      final dayOccs = CalendarGridHelper.occurrencesForDay(
+                        widget.service.events,
+                        d,
+                        hiddenCategories: _hiddenCategories,
+                      );
+                      final plannedHrs = dayOccs.fold<double>(0.0, (acc, o) => acc + o.durationHours);
+                      final focusedHrs = _loggedHoursForDay(d);
+                      final fillRatio = plannedHrs > 0
+                          ? (focusedHrs > 0 ? (focusedHrs / plannedHrs).clamp(0.08, 1.0) : (plannedHrs / 8.0).clamp(0.08, 1.0))
+                          : 0.0;
+                      final barColor = focusedHrs > 0 ? TempoColors.emerald500 : TempoColors.indigo500;
+                      final isDayToday = CalendarGridHelper.isSameDay(d, today);
+
+                      return InkWell(
+                        onTap: () => setState(() {
+                          _selectedDate = d;
+                          if (daysCount > 1) _view = TempoView.day;
+                        }),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          decoration: BoxDecoration(border: Border(left: BorderSide(color: border))),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                DateFormat('EEE').format(d).toUpperCase(),
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: isDayToday ? TempoColors.indigo500 : textMuted,
+                                ),
                               ),
-                            ),
+                              const SizedBox(height: 2),
+                              Container(
+                                width: 22,
+                                height: 22,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: isDayToday ? TempoColors.indigo600 : Colors.transparent,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Text(
+                                  '${d.day}',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: isDayToday
+                                        ? Colors.white
+                                        : (isDark ? TempoColors.slate100 : TempoColors.slate800),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(99),
+                                  child: LinearProgressIndicator(
+                                    value: fillRatio,
+                                    minHeight: 3.5,
+                                    backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                                    valueColor: AlwaysStoppedAnimation(barColor),
+                                  ),
+                                ),
+                              ),
+                              if (plannedHrs > 0 && !(daysCount == 7 && !wide))
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: Text(
+                                    '${plannedHrs.toStringAsFixed(1)}h',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w600, color: textMuted),
+                                  ),
+                                ),
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ),
             ],
           ),
+        ),
+        // Google Calendar-style All-Day Event Strip
+        Builder(
+          builder: (_) {
+            final allDayByCol = [
+              for (final d in days)
+                CalendarGridHelper.occurrencesForDay(
+                  widget.service.events,
+                  d,
+                  hiddenCategories: _hiddenCategories,
+                ).where((o) => o.event.isAllDay).toList(),
+            ];
+            final hasAnyAllDay = allDayByCol.any((list) => list.isNotEmpty);
+            if (!hasAnyAllDay) return const SizedBox.shrink();
+            return Container(
+              decoration: BoxDecoration(
+                color: isDark ? TempoColors.darkSidebar.withOpacity(0.75) : TempoColors.slate50,
+                border: Border(bottom: BorderSide(color: border)),
+              ),
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: gutterWidth,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 6, top: 3),
+                      child: Text(
+                        'ALL DAY',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w700, color: textMuted),
+                      ),
+                    ),
+                  ),
+                  for (final colItems in allDayByCol)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final occ in colItems.take(3))
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 2),
+                                child: InkWell(
+                                  onTap: () {
+                                    if (wide) {
+                                      setState(() => _inspectedEventId = occ.event.id);
+                                    } else {
+                                      _openEventDialog(existing: occ.event);
+                                    }
+                                  },
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: TempoColors.forEvent(occ.event).withOpacity(isDark ? 0.32 : 0.16),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border(left: BorderSide(color: TempoColors.forEvent(occ.event), width: 3)),
+                                    ),
+                                    child: Text(
+                                      occ.event.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        decoration: occ.event.completed ? TextDecoration.lineThrough : null,
+                                        color: isDark ? Colors.white : TempoColors.slate900,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
         ),
         // Scrollable 24-Hour Time Grid
         Expanded(
@@ -1498,6 +2052,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         isToday: CalendarGridHelper.isSameDay(d, today),
                         now: now,
                         isDark: isDark,
+                        wide: wide,
                         border: border,
                         subBorder: subBorder,
                         compact: daysCount == 7 && !wide,
@@ -1517,6 +2072,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     required bool isToday,
     required DateTime now,
     required bool isDark,
+    required bool wide,
     required Color border,
     required Color subBorder,
     required bool compact,
@@ -1525,75 +2081,329 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       widget.service.events,
       day,
       hiddenCategories: _hiddenCategories,
-    );
+    ).where((o) => !o.event.isAllDay).toList();
     final laidOut = CalendarGridHelper.layoutDayOccurrences(occs);
+    final showPaint = _paintDay != null &&
+        _paintAnchorMins != null &&
+        _paintCurrentMins != null &&
+        CalendarGridHelper.isSameDay(_paintDay!, day);
     final nowTop = (now.hour * 60 + now.minute) / 60.0 * _hourHeight;
+    final showHover = _dragHoverDay != null &&
+        _dragHoverMinutes != null &&
+        CalendarGridHelper.isSameDay(_dragHoverDay!, day);
 
     return LayoutBuilder(
-      builder: (context, constraints) {
+      builder: (colCtx, constraints) {
         final colWidth = constraints.maxWidth;
-        return Container(
-          decoration: BoxDecoration(
-            color: isToday ? TempoColors.indigo500.withOpacity(isDark ? 0.04 : 0.025) : Colors.transparent,
-            border: Border(left: BorderSide(color: border)),
-          ),
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              // Hour grid slots (tap empty slot to create event at that day/hour!)
-              for (int h = 0; h < 24; h++)
-                Positioned(
-                  top: h * _hourHeight,
-                  left: 0,
-                  right: 0,
-                  height: _hourHeight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onTap: () {
-                      final start = DateTime(day.year, day.month, day.day, h, 0);
-                      _openEventDialog(initialStart: start, initialEnd: start.add(const Duration(hours: 1)));
-                    },
-                    child: Container(
-                      decoration: BoxDecoration(
-                        border: Border(top: BorderSide(color: subBorder)),
+
+        int snapFromGlobal(Offset globalOffset) {
+          final box = colCtx.findRenderObject() as RenderBox?;
+          if (box == null) return 9 * 60;
+          final local = box.globalToLocal(globalOffset);
+          final rawMins = (local.dy / _hourHeight) * 60.0;
+          return CalendarGridHelper.snapMinutes(rawMins);
+        }
+
+        return DragTarget<Object>(
+          onWillAcceptWithDetails: (details) => details.data is TempoTask || details.data is TempoEvent,
+          onMove: (details) {
+            final snapped = snapFromGlobal(details.offset);
+            if (_dragHoverDay == null ||
+                !CalendarGridHelper.isSameDay(_dragHoverDay!, day) ||
+                _dragHoverMinutes != snapped) {
+              setState(() {
+                _dragHoverDay = day;
+                _dragHoverMinutes = snapped;
+              });
+            }
+          },
+          onLeave: (_) {
+            if (_dragHoverDay != null && CalendarGridHelper.isSameDay(_dragHoverDay!, day)) {
+              setState(() {
+                _dragHoverDay = null;
+                _dragHoverMinutes = null;
+              });
+            }
+          },
+          onAcceptWithDetails: (details) async {
+            final snapped = snapFromGlobal(details.offset);
+            setState(() {
+              _dragHoverDay = null;
+              _dragHoverMinutes = null;
+            });
+            final newStart = DateTime(day.year, day.month, day.day, snapped ~/ 60, snapped % 60);
+            final data = details.data;
+            if (data is TempoTask) {
+              final dur = data.durationMins.clamp(15, 240);
+              final newId = await widget.service.addEvent(
+                title: data.title,
+                startLocal: newStart,
+                endLocal: newStart.add(Duration(minutes: dur)),
+                category: data.category,
+              );
+              if (!mounted) return;
+              if (wide) setState(() => _inspectedEventId = newId);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Scheduled "${data.title}" at ${DateFormat('EEE h:mm a').format(newStart)}')),
+              );
+            } else if (data is TempoEvent) {
+              final origDur = data.endAt.difference(data.startAt);
+              final safeDur = origDur.inMinutes < 15 ? const Duration(minutes: 30) : origDur;
+              await widget.service.updateEvent(data.copyWith(
+                startAt: newStart.toUtc(),
+                endAt: newStart.add(safeDur).toUtc(),
+              ));
+              if (!mounted) return;
+              if (wide) setState(() => _inspectedEventId = data.id);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Moved "${data.title}" to ${DateFormat('EEE h:mm a').format(newStart)}')),
+              );
+            }
+          },
+          builder: (_, __, ___) {
+            return Container(
+              decoration: BoxDecoration(
+                color: isToday ? TempoColors.indigo500.withOpacity(isDark ? 0.04 : 0.025) : Colors.transparent,
+                border: Border(left: BorderSide(color: border)),
+              ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // Google Calendar-style off-hours subtle shading (00:00-08:00 & 22:00-24:00)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: 8 * _hourHeight,
+                    child: IgnorePointer(
+                      child: Container(
+                        color: isDark ? Colors.black.withOpacity(0.14) : TempoColors.slate200.withOpacity(0.22),
                       ),
                     ),
                   ),
-                ),
-              // Event Cards
-              for (final item in laidOut)
-                _buildPositionedEventCard(
-                  item: item,
-                  colWidth: colWidth,
-                  isDark: isDark,
-                  compact: compact,
-                ),
-              // Red Live "Now" Indicator Line
-              if (isToday)
-                Positioned(
-                  top: nowTop,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        Container(height: 1.8, color: TempoColors.red500),
-                        Positioned(
-                          left: -4,
-                          top: -3.5,
-                          child: Container(
-                            width: 9,
-                            height: 9,
-                            decoration: const BoxDecoration(color: TempoColors.red500, shape: BoxShape.circle),
-                          ),
-                        ),
-                      ],
+                  Positioned(
+                    top: 22 * _hourHeight,
+                    left: 0,
+                    right: 0,
+                    height: 2 * _hourHeight,
+                    child: IgnorePointer(
+                      child: Container(
+                        color: isDark ? Colors.black.withOpacity(0.14) : TempoColors.slate200.withOpacity(0.22),
+                      ),
                     ),
                   ),
-                ),
-            ],
-          ),
+                  // Hour grid hairlines
+                  for (int h = 0; h < 24; h++)
+                    Positioned(
+                      top: h * _hourHeight,
+                      left: 0,
+                      right: 0,
+                      height: _hourHeight,
+                      child: IgnorePointer(
+                        child: Container(
+                          decoration: BoxDecoration(
+                            border: Border(top: BorderSide(color: subBorder)),
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Full-column tap (15-min snap) + click-and-drag to paint custom duration
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTapUp: (details) {
+                        final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                        final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15);
+                        final start = DateTime(day.year, day.month, day.day, snapped ~/ 60, snapped % 60);
+                        _openEventDialog(
+                          initialStart: start,
+                          initialEnd: start.add(Duration(minutes: _defaultDurationMins)),
+                        );
+                      },
+                      onVerticalDragStart: wide
+                          ? (details) {
+                              final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                              final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15).toDouble();
+                              setState(() {
+                                _paintDay = day;
+                                _paintAnchorMins = snapped;
+                                _paintCurrentMins = (snapped + 30).clamp(15, 24 * 60.0);
+                              });
+                            }
+                          : null,
+                      onVerticalDragUpdate: wide
+                          ? (details) {
+                              if (_paintDay == null || !CalendarGridHelper.isSameDay(_paintDay!, day)) return;
+                              final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                              final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15, maxVal: 24 * 60).toDouble();
+                              setState(() => _paintCurrentMins = snapped);
+                            }
+                          : null,
+                      onVerticalDragCancel: wide
+                          ? () {
+                              setState(() {
+                                _paintDay = null;
+                                _paintAnchorMins = null;
+                                _paintCurrentMins = null;
+                              });
+                            }
+                          : null,
+                      onVerticalDragEnd: wide
+                          ? (_) {
+                              if (_paintDay == null || _paintAnchorMins == null || _paintCurrentMins == null) return;
+                              final startM = math.min(_paintAnchorMins!, _paintCurrentMins!).round();
+                              final endM = math.max(_paintAnchorMins!, _paintCurrentMins!).round();
+                              final durM = (endM - startM).clamp(15, 24 * 60);
+                              setState(() {
+                                _paintDay = null;
+                                _paintAnchorMins = null;
+                                _paintCurrentMins = null;
+                              });
+                              final start = DateTime(day.year, day.month, day.day, startM ~/ 60, startM % 60);
+                              _openEventDialog(initialStart: start, initialEnd: start.add(Duration(minutes: durM)));
+                            }
+                          : null,
+                    ),
+                  ),
+                  // Optional Free Slots overlay (tap any open gap between classes to book it)
+                  if (_showFreeSlots)
+                    for (final slot in ScheduleAnalyzer.freeSlotsForDay(
+                      events: widget.service.events,
+                      day: day,
+                      hiddenCategories: _hiddenCategories,
+                      minMinutes: 30,
+                    ))
+                      Positioned(
+                        top: (slot.start.hour * 60 + slot.start.minute) * _hourHeight / 60.0 + 2,
+                        left: 3,
+                        right: 3,
+                        height: (slot.minutes * _hourHeight / 60.0 - 4).clamp(22.0, 24 * _hourHeight),
+                        child: InkWell(
+                          onTap: () => _openEventDialog(initialStart: slot.start, initialEnd: slot.end),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: TempoColors.emerald500.withOpacity(isDark ? 0.14 : 0.10),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: TempoColors.emerald500.withOpacity(isDark ? 0.45 : 0.40),
+                                width: 1,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.add_circle_outline, size: 12, color: TempoColors.emerald500),
+                                const SizedBox(width: 4),
+                                Expanded(
+                                  child: Text(
+                                    'Free · ${slot.durationLabel}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: isDark ? const Color(0xFF6EE7B7) : const Color(0xFF047857),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  // Live drag-to-paint preview overlay
+                  if (showPaint)
+                    Builder(
+                      builder: (_) {
+                        final sM = math.min(_paintAnchorMins!, _paintCurrentMins!);
+                        final eM = math.max(sM + 15, math.max(_paintAnchorMins!, _paintCurrentMins!));
+                        final sDt = DateTime(day.year, day.month, day.day, sM.round() ~/ 60, sM.round() % 60);
+                        final eDt = DateTime(day.year, day.month, day.day, eM.round() ~/ 60, eM.round() % 60);
+                        return Positioned(
+                          top: (sM / 60.0) * _hourHeight,
+                          left: 2,
+                          right: 2,
+                          height: math.max(22.0, ((eM - sM) / 60.0) * _hourHeight),
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: TempoColors.indigo500.withOpacity(isDark ? 0.30 : 0.18),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: TempoColors.indigo500, width: 1.5),
+                              ),
+                              child: Text(
+                                '${DateFormat('h:mm a').format(sDt)} – ${DateFormat('h:mm a').format(eDt)} (${(eM - sM).round()}m)',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: TempoColors.indigo600),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  // Drag-and-drop hover slot highlight
+                  if (showHover)
+                    Positioned(
+                      top: (_dragHoverMinutes! / 60.0) * _hourHeight,
+                      left: 2,
+                      right: 2,
+                      height: _hourHeight,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: TempoColors.indigo500.withOpacity(isDark ? 0.25 : 0.14),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: TempoColors.indigo500, width: 1.2),
+                          ),
+                          child: Text(
+                            DateFormat('h:mm a').format(DateTime(day.year, day.month, day.day, _dragHoverMinutes! ~/ 60, _dragHoverMinutes! % 60)),
+                            style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: TempoColors.indigo500),
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Event Cards
+                  for (final item in laidOut)
+                    _buildPositionedEventCard(
+                      item: item,
+                      colWidth: colWidth,
+                      isDark: isDark,
+                      wide: wide,
+                      now: now,
+                      compact: compact,
+                    ),
+                  // Red Live "Now" Indicator Line
+                  if (isToday)
+                    Positioned(
+                      top: nowTop,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Container(height: 1.8, color: TempoColors.red500),
+                            Positioned(
+                              left: -4,
+                              top: -3.5,
+                              child: Container(
+                                width: 9,
+                                height: 9,
+                                decoration: const BoxDecoration(color: TempoColors.red500, shape: BoxShape.circle),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
         );
       },
     );
@@ -1603,88 +2413,241 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     required PositionedOccurrence item,
     required double colWidth,
     required bool isDark,
+    required bool wide,
+    required DateTime now,
     required bool compact,
   }) {
     final occ = item.occurrence;
     final e = occ.event;
     final color = TempoColors.forEvent(e);
+    final isPast = occ.endLocal.isBefore(now);
+    final isSelected = wide && _inspectedEventId == e.id;
+    final isResizingThis = _resizingEventId == e.id &&
+        _resizingDay != null &&
+        CalendarGridHelper.isSameDay(_resizingDay!, occ.day) &&
+        _resizingEndMinutes != null;
+    final effectiveEndMins = isResizingThis ? _resizingEndMinutes! : occ.endMinutes;
     final top = (occ.startMinutes / 60.0) * _hourHeight + 1;
-    final rawHeight = ((occ.endMinutes - occ.startMinutes) / 60.0) * _hourHeight - 2;
+    final rawHeight = ((effectiveEndMins - occ.startMinutes) / 60.0) * _hourHeight - 2;
     final height = math.max(22.0, rawHeight);
 
     final slotW = (colWidth - 4) / item.colCount;
     final left = 2.0 + (item.col * slotW);
     final width = math.max(18.0, slotW - 2);
 
-    return Positioned(
-      top: top,
-      left: left,
-      width: width,
-      height: height,
+    final cardVisual = Opacity(
+      opacity: isPast ? 0.56 : 1.0,
       child: Material(
         color: Colors.transparent,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(6),
           child: InkWell(
-            onTap: () => _openEventDialog(existing: e),
-            child: Container(
-              padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 6, vertical: height < 32 ? 2 : 4),
-              decoration: BoxDecoration(
-                color: color.withOpacity(isDark ? 0.24 : 0.13),
-                border: Border(
-                  left: BorderSide(color: color, width: 3.5),
-                  top: BorderSide(color: color.withOpacity(0.25), width: 0.6),
-                  right: BorderSide(color: color.withOpacity(0.25), width: 0.6),
-                  bottom: BorderSide(color: color.withOpacity(0.25), width: 0.6),
-                ),
-              ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            onTap: () {
+              if (wide) {
+                setState(() => _inspectedEventId = e.id);
+              } else {
+                _openEventDialog(existing: e);
+              }
+            },
+            child: Stack(
               children: [
-                Text(
-                  e.title,
-                  maxLines: height > 52 ? 2 : 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: compact ? 9.5 : 11,
-                    fontWeight: FontWeight.w700,
-                    height: 1.15,
-                    color: isDark ? Colors.white : TempoColors.slate900,
+                Positioned.fill(
+                  child: Container(
+                    padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 6, vertical: height < 32 ? 2 : 4),
+                    decoration: BoxDecoration(
+                      color: color.withOpacity(isDark ? (isSelected ? 0.34 : 0.24) : (isSelected ? 0.22 : 0.13)),
+                      border: Border(
+                        left: BorderSide(color: color, width: 3.5),
+                        top: BorderSide(color: isSelected ? color : color.withOpacity(0.25), width: isSelected ? 1.2 : 0.6),
+                        right: BorderSide(color: isSelected ? color : color.withOpacity(0.25), width: isSelected ? 1.2 : 0.6),
+                        bottom: BorderSide(color: isSelected ? color : color.withOpacity(0.25), width: isSelected ? 1.2 : 0.6),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            if (e.completed) ...[
+                              const Icon(Icons.check_circle, size: 11, color: TempoColors.emerald500),
+                              const SizedBox(width: 3),
+                            ],
+                            Expanded(
+                              child: Text(
+                                e.title,
+                                maxLines: height > 52 ? 2 : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: compact ? 9.5 : 11,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.15,
+                                  decoration: e.completed ? TextDecoration.lineThrough : null,
+                                  color: isDark ? Colors.white : TempoColors.slate900,
+                                ),
+                              ),
+                            ),
+                            if (e.reminderMode == 'alarm' && e.reminderMins != null && !compact) ...[
+                              const SizedBox(width: 2),
+                              const Icon(Icons.alarm, size: 11, color: TempoColors.rose500),
+                            ],
+                          ],
+                        ),
+                        if (height >= 44 && !compact)
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  DateFormat('h:mm a').format(occ.startLocal),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: isDark ? TempoColors.slate300 : TempoColors.slate600,
+                                  ),
+                                ),
+                              ),
+                              if (e.recurrence != 'none') ...[
+                                const SizedBox(width: 3),
+                                Icon(Icons.repeat, size: 10, color: isDark ? TempoColors.slate300 : TempoColors.slate600),
+                              ],
+                            ],
+                          ),
+                        if (height >= 60 && !compact && e.notes.isNotEmpty)
+                          Text(
+                            e.notes,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 9.5, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
-                if (height >= 36 && !compact)
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          DateFormat('h:mm a').format(occ.startLocal),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w500,
-                            color: isDark ? TempoColors.slate300 : TempoColors.slate600,
-                          ),
-                        ),
-                      ),
-                      if (e.recurrence != 'none') ...[
-                        const SizedBox(width: 3),
-                        Icon(Icons.repeat, size: 10, color: isDark ? TempoColors.slate300 : TempoColors.slate600),
-                      ],
-                    ],
-                  ),
-                if (height >= 54 && !compact && e.notes.isNotEmpty)
-                  Text(
-                    e.notes,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 9.5, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
-                  ),
+
               ],
             ),
           ),
+        ),
+      ),
+    );
+
+    final feedbackWidget = Material(
+      elevation: 6,
+      color: Colors.transparent,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          width: math.max(90.0, width),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          decoration: BoxDecoration(
+            color: (isDark ? TempoColors.darkCard : Colors.white).withOpacity(0.95),
+            border: Border(
+              left: BorderSide(color: color, width: 4),
+              top: BorderSide(color: color.withOpacity(0.5), width: 1),
+              right: BorderSide(color: color.withOpacity(0.5), width: 1),
+              bottom: BorderSide(color: color.withOpacity(0.5), width: 1),
+            ),
+          ),
+          child: Text(
+            e.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: isDark ? Colors.white : TempoColors.slate900),
           ),
         ),
+      ),
+    );
+
+    final draggableCard = wide
+        ? Draggable<TempoEvent>(
+            data: e,
+            dragAnchorStrategy: pointerDragAnchorStrategy,
+            feedback: feedbackWidget,
+            childWhenDragging: Opacity(opacity: 0.35, child: cardVisual),
+            child: cardVisual,
+          )
+        : LongPressDraggable<TempoEvent>(
+            data: e,
+            dragAnchorStrategy: pointerDragAnchorStrategy,
+            feedback: feedbackWidget,
+            childWhenDragging: Opacity(opacity: 0.35, child: cardVisual),
+            child: cardVisual,
+          );
+
+    return Positioned(
+      top: top,
+      left: left,
+      width: width,
+      height: height,
+      child: Stack(
+        children: [
+          Positioned.fill(child: draggableCard),
+          if (!compact && height >= 26)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 9,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeUpDown,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: (_) {
+                    setState(() {
+                      _resizingEventId = e.id;
+                      _resizingDay = occ.day;
+                      _resizingEndMinutes = occ.endMinutes;
+                    });
+                  },
+                  onVerticalDragUpdate: (details) {
+                    if (_resizingEventId != e.id) return;
+                    final deltaMins = (details.delta.dy / _hourHeight) * 60.0;
+                    final nextRaw = (_resizingEndMinutes ?? occ.endMinutes) + deltaMins;
+                    final minEnd = (occ.startMinutes + 15).round();
+                    setState(() {
+                      _resizingEndMinutes = nextRaw.clamp(minEnd.toDouble(), 24 * 60.0);
+                    });
+                  },
+                  onVerticalDragCancel: () {
+                    if (_resizingEventId != e.id) return;
+                    setState(() {
+                      _resizingEventId = null;
+                      _resizingDay = null;
+                      _resizingEndMinutes = null;
+                    });
+                  },
+                  onVerticalDragEnd: (_) async {
+                    if (_resizingEventId != e.id) return;
+                    final minEnd = (occ.startMinutes + 15).round();
+                    final snappedEnd = CalendarGridHelper.snapMinutes(
+                      _resizingEndMinutes ?? occ.endMinutes,
+                      minVal: minEnd,
+                      maxVal: 24 * 60,
+                    );
+                    setState(() {
+                      _resizingEventId = null;
+                      _resizingDay = null;
+                      _resizingEndMinutes = null;
+                    });
+                    final newDurMins = (snappedEnd - occ.startMinutes.round()).clamp(15, 24 * 60);
+                    final updatedEnd = e.startAt.toLocal().add(Duration(minutes: newDurMins));
+                    await widget.service.updateEvent(e.copyWith(endAt: updatedEnd.toUtc()));
+                  },
+                  child: Center(
+                    child: Container(
+                      width: 22,
+                      height: 2.5,
+                      decoration: BoxDecoration(
+                        color: color.withOpacity(0.55),
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1839,7 +2802,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
-              color: isDark ? TempoColors.slate900 : Colors.white,
+              color: isDark ? TempoColors.darkCard : Colors.white,
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: isDark ? TempoColors.slate800 : TempoColors.slate200),
             ),
@@ -1858,7 +2821,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       Text(e.title, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
                       const SizedBox(height: 2),
                       Text(
-                        '$timeRange · ${e.category}${e.recurrence != "none" ? " · Weekly ${e.recurrence}" : ""}${e.notes.isNotEmpty ? " · ${e.notes}" : ""}',
+                        '$timeRange · ${TempoColorStore.instance.labelForCategory(e.category)}${e.recurrence != "none" ? " · ${e.recurrence[0].toUpperCase()}${e.recurrence.substring(1)}" : ""}${e.notes.isNotEmpty ? " · ${e.notes}" : ""}',
                         style: TextStyle(fontSize: 11.5, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
                       ),
                     ],
@@ -1901,7 +2864,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Widget _buildFocusStudio(bool isDark) {
     final progress = _pomoTotalSecs > 0 ? (1 - (_secondsLeft / _pomoTotalSecs)).clamp(0.0, 1.0) : 0.0;
     final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
-    final surface = isDark ? TempoColors.slate900 : Colors.white;
+    final surface = isDark ? TempoColors.darkCard : Colors.white;
     final logs = widget.service.focusLogs.take(8).toList();
 
     return SingleChildScrollView(
@@ -2049,12 +3012,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   // ---------- Reports & Insights View ----------
 
   Widget _buildReportsView(bool isDark) {
-    final builtIn = [
-      ReportConfig(id: 'b1', title: 'Hours by Category (7d)', source: 'events', groupBy: 'category', metric: 'hours', rangeDays: 7, updatedAt: DateTime.now().toUtc()),
-      ReportConfig(id: 'b2', title: 'Focus Minutes by Day (7d)', source: 'focus_logs', groupBy: 'weekday', metric: 'hours', rangeDays: 7, updatedAt: DateTime.now().toUtc()),
-      ReportConfig(id: 'b3', title: 'Tasks by Priority', source: 'tasks', groupBy: 'priority', metric: 'count', rangeDays: 30, updatedAt: DateTime.now().toUtc()),
-    ];
-    final allReports = [...builtIn, ...widget.service.customReports];
+    final allReports = widget.service.allReports;
     final doneTasks = widget.service.tasks.where((t) => t.done).length;
     final totalTasks = widget.service.tasks.length;
     final totalFocusMins = widget.service.focusLogs.fold<int>(0, (acc, f) => acc + f.minutes);
@@ -2073,7 +3031,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ],
         ),
         const SizedBox(height: 16),
-        for (final cfg in allReports) _buildReportCard(cfg, isDark, isCustom: !builtIn.any((b) => b.id == cfg.id)),
+        for (final cfg in allReports) _buildReportCard(cfg, isDark, isCustom: !cfg.isBuiltIn),
       ],
     );
   }
@@ -2083,7 +3041,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       width: 170,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: isDark ? TempoColors.slate900 : Colors.white,
+        color: isDark ? TempoColors.darkCard : Colors.white,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: isDark ? TempoColors.slate800 : TempoColors.slate200),
       ),
@@ -2112,7 +3070,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: isDark ? TempoColors.slate900 : Colors.white,
+        color: isDark ? TempoColors.darkCard : Colors.white,
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: isDark ? TempoColors.slate800 : TempoColors.slate200),
       ),
@@ -2207,7 +3165,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildMobileBottomBar(bool isDark, Color surface, Color border) {
     final idx = switch (_view) {
-      TempoView.week || TempoView.day || TempoView.month || TempoView.agenda => 0,
+      TempoView.week || TempoView.threeDay || TempoView.day || TempoView.month || TempoView.agenda => 0,
       TempoView.focus => 1,
       TempoView.reports => 2,
     };
@@ -2223,7 +3181,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         selectedIndex: idx,
         onDestinationSelected: (i) {
           if (i == 0) {
-            setState(() => _view = TempoView.week);
+            setState(() => _view = TempoView.threeDay);
           } else if (i == 1) {
             setState(() => _view = TempoView.focus);
           } else if (i == 2) {
@@ -2350,6 +3308,60 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Copied tempo-ai endpoint URL')));
             },
           ),
+        ListTile(
+          leading: const Icon(Icons.smart_toy_outlined, color: TempoColors.indigo500),
+          title: const Text('Copy AI Assistant Guide'),
+          subtitle: const Text('Ready-to-paste command prompt for Gemini, ChatGPT, Claude, or CLI'),
+          onTap: () async {
+            final guide = _buildAiAssistantGuide(endpointUrl: aiUrl);
+            await Clipboard.setData(ClipboardData(text: guide));
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Copied AI Assistant Command Guide to clipboard')),
+            );
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.terminal, color: TempoColors.emerald500),
+          title: const Text('Copy Read-All CLI Command'),
+          subtitle: const Text('Run in terminal to fetch all tasks, events & free slots for AI'),
+          onTap: () async {
+            final url = aiUrl.isNotEmpty ? aiUrl : 'https://<YOUR_PROJECT_REF>.supabase.co/functions/v1/tempo-ai';
+            final cmd = "curl -sS -X POST '$url' -H 'Authorization: Bearer \$TEMPO_TOKEN' -H 'Content-Type: application/json' -d '{\"action\":\"read_all\",\"days\":7}'";
+            await Clipboard.setData(ClipboardData(text: cmd));
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Copied read_all curl command (set TEMPO_TOKEN first)')),
+            );
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.content_copy_outlined, color: TempoColors.violet500),
+          title: const Text('Copy Schedule & Tasks for AI'),
+          subtitle: const Text('Exports all open tasks, 7-day events & free slots (works offline)'),
+          onTap: () async {
+            final snap = ScheduleAnalyzer.buildAiPlanningSnapshot(
+              events: widget.service.events,
+              tasks: widget.service.tasks,
+              now: DateTime.now(),
+              days: 7,
+            );
+            await Clipboard.setData(ClipboardData(text: snap));
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Copied full AI planning snapshot to clipboard')),
+            );
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.insights_outlined, color: TempoColors.indigo500),
+          title: const Text('Analyze Schedule & Free Slots'),
+          subtitle: const Text('Deep-work ratio, conflicts, free windows & task auto-pack'),
+          onTap: () {
+            Navigator.pop(dialogCtx);
+            unawaited(_openScheduleAnalyzerDialog());
+          },
+        ),
         if (signedIn)
           ListTile(
             leading: const Icon(Icons.key),
@@ -2396,6 +3408,52 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     }
                   },
           ),
+        ListTile(
+          leading: const Icon(Icons.notifications_active_outlined, color: TempoColors.indigo500),
+          title: const Text('Test Reminder Notification'),
+          subtitle: const Text('Send a sample calendar notification right now'),
+          onTap: () async {
+            await NotificationService.instance.showNow(
+              title: 'Tempo Reminder Test',
+              body: 'Event reminders are working (default 30 min before).',
+              asAlarm: false,
+            );
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Test notification sent')));
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.alarm, color: TempoColors.rose500),
+          title: const Text('Test Alarm Alert'),
+          subtitle: const Text('Send a high-priority full-screen Alarm alert now'),
+          onTap: () async {
+            await NotificationService.instance.showNow(
+              title: 'ALARM: Tempo Alarm Test',
+              body: 'High-priority alarm channel is active!',
+              asAlarm: true,
+            );
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Test alarm alert triggered')));
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.calendar_today_outlined, color: TempoColors.indigo500),
+          title: const Text('Export Calendar (.ics)'),
+          subtitle: const Text('Copy RFC 5545 iCalendar (events + focus logs)'),
+          onTap: () async {
+            Navigator.pop(dialogCtx);
+            await _exportIcsToClipboard();
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.nights_stay_outlined, color: TempoColors.violet500),
+          title: const Text('Daily Review & Shutdown'),
+          subtitle: const Text('Planned vs. focused, Markdown summary & task rollover'),
+          onTap: () {
+            Navigator.pop(dialogCtx);
+            unawaited(_openDailyReviewDialog());
+          },
+        ),
         if (signedIn)
           ListTile(
             leading: Icon(Icons.logout, color: cs.error),
@@ -2545,7 +3603,21 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 if (!ctx.mounted) return;
                 ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Token copied')));
               },
-              child: const Text('Copy'),
+              child: const Text('Copy Token'),
+            ),
+            TextButton(
+              onPressed: () async {
+                final guide = _buildAiAssistantGuide(
+                  endpointUrl: tempoAiEndpointUrl,
+                  token: token,
+                );
+                await Clipboard.setData(ClipboardData(text: guide));
+                if (!ctx.mounted) return;
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('Copied full AI Guide with token embedded')),
+                );
+              },
+              child: const Text('Copy Guide + Token'),
             ),
             FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Done')),
           ],
@@ -2557,6 +3629,259 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _generatingToken = false);
     }
+  }
+
+
+
+  Future<void> _openScheduleAnalyzerDialog() async {
+    final now = DateTime.now();
+    final analysis = ScheduleAnalyzer.analyzeRange(
+      events: widget.service.events,
+      startDay: _selectedDate,
+      days: 7,
+      hiddenCategories: _hiddenCategories,
+    );
+    final openTasks = widget.service.tasks.where((t) => !t.done).toList()
+      ..sort((a, b) {
+        if (a.mit != b.mit) return a.mit ? -1 : 1;
+        return a.priority.compareTo(b.priority);
+      });
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? TempoColors.slate400 : TempoColors.slate500;
+    final sortedCats = analysis.minutesByCategory.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final maxCatMins = sortedCats.isEmpty ? 1 : sortedCats.first.value.clamp(1, 100000);
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.insights_outlined, color: TempoColors.indigo500, size: 20),
+            SizedBox(width: 8),
+            Expanded(child: Text('Schedule Analyzer (7 Days)', overflow: TextOverflow.ellipsis)),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 460,
+            maxHeight: MediaQuery.sizeOf(context).height * 0.68,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _analyzerKpi('Scheduled', '${(analysis.totalScheduledMinutes / 60).toStringAsFixed(1)}h', TempoColors.indigo500, isDark),
+                    _analyzerKpi('Free (8a-10p)', '${(analysis.totalFreeMinutes / 60).toStringAsFixed(1)}h', TempoColors.emerald500, isDark),
+                    _analyzerKpi('Deep Work', '${analysis.deepWorkPercent}%', TempoColors.violet500, isDark),
+                    _analyzerKpi('Conflicts', '${analysis.conflicts.length}', analysis.conflicts.isEmpty ? TempoColors.emerald500 : TempoColors.rose500, isDark),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (analysis.longestFreeSlotToday != null) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: TempoColors.emerald500.withOpacity(isDark ? 0.14 : 0.08),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: TempoColors.emerald500.withOpacity(0.35)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.event_available, size: 18, color: TempoColors.emerald500),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Longest Free Window Today', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                              Text(
+                                '${DateFormat.jm().format(analysis.longestFreeSlotToday!.start)} – ${DateFormat.jm().format(analysis.longestFreeSlotToday!.end)} (${analysis.longestFreeSlotToday!.durationLabel})',
+                                style: TextStyle(fontSize: 12, color: muted),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            final sl = analysis.longestFreeSlotToday!;
+                            Navigator.pop(ctx);
+                            _openEventDialog(initialStart: sl.start, initialEnd: sl.end);
+                          },
+                          child: const Text('Book'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (analysis.conflicts.isNotEmpty) ...[
+                  const Text('Overlapping Conflicts', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: TempoColors.rose500)),
+                  const SizedBox(height: 4),
+                  for (final c in analysis.conflicts.take(4))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        '• ${DateFormat('EEE, MMM d').format(c.day)}: "${c.first.title}" & "${c.second.title}" (${c.overlapMinutes}m overlap)',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                ],
+                if (analysis.overloadedDays.isNotEmpty || analysis.backToBackChains > 0) ...[
+                  Text(
+                    'Pacing Alerts: ${analysis.overloadedDays.length} day(s) >8h · ${analysis.backToBackChains} back-to-back transition(s)',
+                    style: const TextStyle(fontSize: 11.5, color: TempoColors.amber500, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                if (sortedCats.isNotEmpty) ...[
+                  Text('Time by Category', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: muted)),
+                  const SizedBox(height: 6),
+                  for (final entry in sortedCats.take(6)) ...[
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 82,
+                          child: Text(
+                            TempoColorStore.instance.labelForCategory(entry.key),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              value: entry.value / maxCatMins,
+                              minHeight: 8,
+                              color: TempoColorStore.instance.colorForCategory(entry.key),
+                              backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate200,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text('${(entry.value / 60).toStringAsFixed(1)}h', style: TextStyle(fontSize: 11, color: muted)),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                  ],
+                  const SizedBox(height: 10),
+                ],
+                if (openTasks.isNotEmpty) ...[
+                  Text('Quick-Schedule Open Tasks into Free Slots', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: muted)),
+                  const SizedBox(height: 6),
+                  for (final t in openTasks.take(5))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${t.priority} · ${t.title} (${t.durationMins}m)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              final slotStart = widget.service.findNextFreeSlot(_selectedDate, durationMins: t.durationMins);
+                              await widget.service.addEvent(
+                                title: t.title,
+                                startLocal: slotStart,
+                                endLocal: slotStart.add(Duration(minutes: t.durationMins)),
+                                category: t.category,
+                              );
+                              if (!ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              if (!mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Scheduled "${t.title}" at ${DateFormat('EEE h:mm a').format(slotStart)}')),
+                              );
+                            },
+                            child: const Text('Schedule'),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton.icon(
+            icon: const Icon(Icons.copy, size: 15),
+            label: const Text('Copy for AI'),
+            onPressed: () async {
+              final snap = ScheduleAnalyzer.buildAiPlanningSnapshot(
+                events: widget.service.events,
+                tasks: widget.service.tasks,
+                now: now,
+                days: 7,
+              );
+              await Clipboard.setData(ClipboardData(text: snap));
+              if (!ctx.mounted) return;
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(content: Text('Copied 7-day schedule, tasks & free slots for AI')),
+              );
+            },
+          ),
+          FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Widget _analyzerKpi(String label, String value, Color accent, bool isDark) {
+    return Container(
+      width: 96,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+      decoration: BoxDecoration(
+        color: accent.withOpacity(isDark ? 0.14 : 0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: accent.withOpacity(0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(value, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: accent)),
+          Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10.5, color: isDark ? TempoColors.slate400 : TempoColors.slate600)),
+        ],
+      ),
+    );
+  }
+
+  String _buildAiAssistantGuide({required String endpointUrl, String? token}) {
+    final tok = (token != null && token.isNotEmpty) ? token : '<PASTE_YOUR_TEMPO_AI_TOKEN>';
+    final url = endpointUrl.isNotEmpty ? endpointUrl : 'https://<YOUR_PROJECT_REF>.supabase.co/functions/v1/tempo-ai';
+    return '''You have access to my Tempo Calendar (v4.3.0) via HTTP.
+
+Endpoint: $url
+Headers:
+  Authorization: Bearer $tok
+  Content-Type: application/json
+
+Quick Discovery:
+- Send POST {"action": "help"} anytime to get the live JSON schema of all 30 actions.
+- Send GET ?limit=100&offset=0 for a full snapshot (events, tasks, focus logs, categories, reports, preferences).
+
+Common POST Actions:
+- Events: list_events, search_events, get_event, add_event, bulk_add_events, update_event, reschedule_event, split_event, delete_event
+  add_event / update_event fields: title, start_at (ISO), end_at (ISO), tz (IANA), category (slug), color_hex (#RRGGBB or null), location, notes, recurrence (none|daily|weekly|weekdays|monthly), reminder_mins (0..10080 or null, default 30), reminder_mode (notification|alarm), is_all_day (bool), completed (bool)
+- Tasks: list_tasks, add_task, update_task, toggle_task, delete_task
+  add_task fields: title, priority (P1..P4), duration_mins (5..480), category, recurrence (none|daily|weekly), mit (bool), notes
+- Focus: list_focus_logs, log_focus, delete_focus_log
+- Custom Categories & Colors: list_categories, upsert_category ({id, label, color_hex}), delete_category
+- Reports & Preferences: list_reports, create_report, delete_report, get_preferences, update_preferences
+- Planning & Bulk Sync: find_free_slots ({date, duration_mins, buffer_mins}), daily_summary ({date}), read_all ({days: 7}), apply_schedule_plan ({add_events, update_events, add_tasks, update_tasks, delete_event_ids, delete_task_ids})''';
   }
 
   Future<void> _openManageTokensDialog() async {
@@ -2650,6 +3975,231 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  // ---------- Quick Search & Custom Color Helpers ----------
+
+  Future<Color?> _pickCustomColorDialog(Color initial, String title) {
+    return showDialog<Color>(
+      context: context,
+      builder: (_) => _CustomColorPickerDialog(initialColor: initial, title: title),
+    );
+  }
+
+  Future<void> _openQuickSearch() async {
+    if (_searchOpen) return;
+    _searchOpen = true;
+    QuickSearchResult? res;
+    try {
+      res = await showDialog<QuickSearchResult>(
+        context: context,
+        builder: (_) => TempoQuickSearchDialog(
+          events: widget.service.events,
+          tasks: widget.service.tasks,
+        ),
+      );
+    } finally {
+      _searchOpen = false;
+    }
+    if (res == null || !mounted) return;
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    if (res.event != null) {
+      final ev = res.event!;
+      setState(() {
+        _selectedDate = CalendarGridHelper.startOfDay(ev.startAt.toLocal());
+        _miniMonth = DateTime(_selectedDate.year, _selectedDate.month, 1);
+        if (_view == TempoView.focus || _view == TempoView.reports) {
+          _view = wide ? TempoView.week : TempoView.threeDay;
+        }
+        if (wide) _inspectedEventId = ev.id;
+      });
+      if (!wide) unawaited(_openEventDialog(existing: ev));
+    } else if (res.task != null) {
+      unawaited(_openTaskDialog(existing: res.task!));
+    } else if (res.action == 'new_event') {
+      final st = _smartDefaultStart();
+      unawaited(_openEventDialog(initialStart: st, initialEnd: st.add(Duration(minutes: _defaultDurationMins))));
+    } else if (res.action == 'review') {
+      unawaited(_openDailyReviewDialog());
+    } else if (res.action == 'export_ics') {
+      unawaited(_exportIcsToClipboard());
+    } else if (res.action == 'today') {
+      _goToday();
+    } else if (res.action == 'focus') {
+      setState(() => _view = TempoView.focus);
+    } else if (res.action == 'colors') {
+      unawaited(_openCategoryColorManager());
+    } else if (res.action == 'theme') {
+      widget.onToggleTheme?.call();
+    }
+  }
+
+  Future<void> _exportIcsToClipboard() async {
+    final ics = TempoIcsCodec.exportCalendar(
+      events: widget.service.events,
+      focusLogs: widget.service.focusLogs,
+      includeFocusLogs: true,
+    );
+    await Clipboard.setData(ClipboardData(text: ics));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Copied RFC 5545 .ics (${widget.service.events.length} events + ${widget.service.focusLogs.length} focus logs) to clipboard',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openDailyReviewDialog() async {
+    final today = CalendarGridHelper.startOfDay(DateTime.now());
+    final todayOccs = CalendarGridHelper.occurrencesForDay(widget.service.events, today);
+    final plannedMins = todayOccs.fold<int>(0, (acc, o) => acc + (o.durationHours * 60).round());
+    final focusedMins = widget.service.focusLogs
+        .where((l) => CalendarGridHelper.isSameDay(l.loggedDate, today))
+        .fold<int>(0, (acc, l) => acc + l.minutes);
+    final completedTasks = widget.service.tasks.where((t) => t.done).toList();
+    final pendingTasks = widget.service.tasks.where((t) => !t.done).toList();
+    final dateStr = DateFormat('EEE, MMM d, yyyy').format(today);
+
+    final mdBuf = StringBuffer()
+      ..writeln('# Daily Review — $dateStr')
+      ..writeln('')
+      ..writeln('- **Planned:** ${(plannedMins / 60).toStringAsFixed(1)}h (${todayOccs.length} blocks)')
+      ..writeln('- **Focused:** ${(focusedMins / 60).toStringAsFixed(1)}h ($focusedMins min)')
+      ..writeln('- **Tasks:** ${completedTasks.length} done / ${pendingTasks.length} pending')
+      ..writeln('')
+      ..writeln('## Completed')
+      ..writeln(completedTasks.isEmpty ? '- (none)' : completedTasks.map((t) => '- [x] ${t.title}').join('\n'))
+      ..writeln('')
+      ..writeln('## Rollover / Next')
+      ..writeln(pendingTasks.isEmpty ? '- (all clear)' : pendingTasks.map((t) => '- [ ] [${t.priority}] ${t.title} (${t.durationMins}m)').join('\n'));
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.nights_stay_outlined, color: TempoColors.violet500, size: 22),
+            const SizedBox(width: 8),
+            Expanded(child: Text('Daily Review · ${DateFormat('MMM d').format(today)}')),
+          ],
+        ),
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: _reviewStatTile('Planned', '${(plannedMins / 60).toStringAsFixed(1)}h', TempoColors.indigo600),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _reviewStatTile('Focused', '${(focusedMins / 60).toStringAsFixed(1)}h', TempoColors.emerald500),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _reviewStatTile('Tasks', '${completedTasks.length}/${completedTasks.length + pendingTasks.length}', TempoColors.violet500),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Unfinished Tasks (${pendingTasks.length})',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                if (pendingTasks.isEmpty)
+                  const Text('All tasks complete! Great wrap-up.', style: TextStyle(fontSize: 12, color: TempoColors.emerald500))
+                else
+                  for (final t in pendingTasks.take(6))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(color: TempoColors.forPriority(t.priority), shape: BoxShape.circle),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                          ),
+                          Text('${t.durationMins}m', style: const TextStyle(fontSize: 11, color: TempoColors.slate400)),
+                        ],
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(ctx);
+              await Clipboard.setData(ClipboardData(text: mdBuf.toString()));
+              if (ctx.mounted) {
+                messenger.showSnackBar(const SnackBar(content: Text('Daily review Markdown copied')));
+              }
+            },
+            icon: const Icon(Icons.copy, size: 15),
+            label: const Text('Copy Markdown'),
+          ),
+          if (pendingTasks.isNotEmpty)
+            FilledButton.tonalIcon(
+              onPressed: () async {
+                final tomorrow = DateTime(today.year, today.month, today.day + 1, 9, 0);
+                var cursor = tomorrow;
+                var scheduled = 0;
+                for (final t in pendingTasks.take(4)) {
+                  final dur = t.durationMins.clamp(15, 180);
+                  await widget.service.addEvent(
+                    title: t.title,
+                    startLocal: cursor,
+                    endLocal: cursor.add(Duration(minutes: dur)),
+                    category: t.category,
+                    notes: 'Rolled over from ${DateFormat('MMM d').format(today)}',
+                  );
+                  cursor = cursor.add(Duration(minutes: dur + 10));
+                  scheduled++;
+                }
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Rolled $scheduled unfinished task(s) onto tomorrow morning')),
+                  );
+                }
+              },
+              icon: const Icon(Icons.next_plan_outlined, size: 16),
+              label: const Text('Roll to Tomorrow'),
+            ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Done')),
+        ],
+      ),
+    );
+  }
+
+  Widget _reviewStatTile(String label, String value, Color accent) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: accent.withOpacity(0.10),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: TempoColors.slate500)),
+          const SizedBox(height: 2),
+          Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: accent)),
+        ],
+      ),
+    );
+  }
+
   // ---------- CRUD Dialog Launchers ----------
 
   Future<void> _openCategoryColorManager() async {
@@ -2675,6 +4225,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         initialEnd: initialEnd,
         prefillTitle: prefillTitle,
         prefillCategory: prefillCategory,
+        defaultDurationMins: _defaultDurationMins,
+        onDurationPicked: (mins) => setState(() => _defaultDurationMins = mins.clamp(15, 240)),
         onDelete: existing != null ? () => _deleteEventWithUndo(existing) : null,
       ),
     );
@@ -2704,6 +4256,8 @@ class _EventDialog extends StatefulWidget {
   final DateTime? initialEnd;
   final String? prefillTitle;
   final String? prefillCategory;
+  final int defaultDurationMins;
+  final ValueChanged<int>? onDurationPicked;
   final VoidCallback? onDelete;
 
   const _EventDialog({
@@ -2713,6 +4267,8 @@ class _EventDialog extends StatefulWidget {
     this.initialEnd,
     this.prefillTitle,
     this.prefillCategory,
+    this.defaultDurationMins = 30,
+    this.onDurationPicked,
     this.onDelete,
   });
 
@@ -2721,7 +4277,8 @@ class _EventDialog extends StatefulWidget {
 }
 
 class _EventDialogState extends State<_EventDialog> {
-  static const _baseRecurrences = ['none', 'daily', 'weekly'];
+  static const _baseRecurrences = ['none', 'daily', 'weekdays', 'weekly', 'monthly'];
+  late final TextEditingController _quickAdd;
   late final TextEditingController _title;
   late final TextEditingController _location;
   late final TextEditingController _notes;
@@ -2729,6 +4286,11 @@ class _EventDialogState extends State<_EventDialog> {
   late DateTime _end;
   late String _category;
   late String _recurrence;
+  String _createMode = 'event'; // 'event' | 'focus' | 'task'
+  String _taskPriority = 'P2';
+  int? _reminderMins = 30;
+  String _reminderMode = 'notification';
+  bool _isAllDay = false;
   Color? _customEventColor;
   String? _titleError;
 
@@ -2737,11 +4299,12 @@ class _EventDialogState extends State<_EventDialog> {
     super.initState();
     final e = widget.existing;
     final now = DateTime.now();
+    _quickAdd = TextEditingController();
     _title = TextEditingController(text: e?.title ?? widget.prefillTitle ?? '');
     _location = TextEditingController(text: e?.location ?? '');
     _notes = TextEditingController(text: e?.notes ?? '');
-    _start = e?.startAt.toLocal() ?? widget.initialStart ?? now.add(const Duration(minutes: 30));
-    _end = e?.endAt.toLocal() ?? widget.initialEnd ?? _start.add(const Duration(hours: 1));
+    _start = e?.startAt.toLocal() ?? widget.initialStart ?? CalendarGridHelper.nextQuarterHour(now);
+    _end = e?.endAt.toLocal() ?? widget.initialEnd ?? _start.add(Duration(minutes: widget.defaultDurationMins));
     final storeCats = TempoColorStore.instance.categories;
     final fallbackCat = storeCats.isNotEmpty ? storeCats.first.id : 'general';
     _category = (e != null && e.category.trim().isNotEmpty)
@@ -2749,12 +4312,17 @@ class _EventDialogState extends State<_EventDialog> {
         : (widget.prefillCategory?.trim().toLowerCase() ?? fallbackCat);
     _recurrence = (e != null && e.recurrence.trim().isNotEmpty) ? e.recurrence.trim() : 'none';
     if (e != null) {
-      _customEventColor = TempoColorStore.instance.eventColorOverride(e.id);
+      _reminderMins = e.reminderMins;
+      _reminderMode = e.reminderMode == 'alarm' ? 'alarm' : 'notification';
+      _isAllDay = e.isAllDay;
+      _customEventColor = (e.colorHex != null ? TempoColorStore.parseHexColor(e.colorHex!) : null) ??
+          TempoColorStore.instance.eventColorOverride(e.id);
     }
   }
 
   @override
   void dispose() {
+    _quickAdd.dispose();
     _title.dispose();
     _location.dispose();
     _notes.dispose();
@@ -2821,21 +4389,144 @@ class _EventDialogState extends State<_EventDialog> {
     final recurrences = [..._baseRecurrences, if (!_baseRecurrences.contains(_recurrence)) _recurrence];
     final catColor = store.colorForCategory(_category);
 
+    final isCreating = widget.existing == null;
+    final durMins = _end.difference(_start).inMinutes;
+
     return AlertDialog(
-      title: Text(widget.existing == null ? 'New Event' : 'Edit Event'),
-      content: SingleChildScrollView(
-        child: Column(
+      title: Text(
+        isCreating
+            ? (_createMode == 'task' ? 'New Task' : (_createMode == 'focus' ? 'New Focus Block' : 'New Event'))
+            : 'Edit Event',
+      ),
+      content: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.65),
+        child: SingleChildScrollView(
+          child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (isCreating) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Event', style: TextStyle(fontSize: 12)),
+                    selected: _createMode == 'event',
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _createMode = 'event'),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Focus', style: TextStyle(fontSize: 12)),
+                    selected: _createMode == 'focus',
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() {
+                      _createMode = 'focus';
+                      _category = 'focus';
+                    }),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Task', style: TextStyle(fontSize: 12)),
+                    selected: _createMode == 'task',
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _createMode = 'task'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (isCreating) ...[
+              TextField(
+                controller: _quickAdd,
+                decoration: InputDecoration(
+                  labelText: 'Quick Add (natural language)',
+                  hintText: 'e.g. Deep Work tomorrow 4pm 90m #focus #8B5CF6',
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    tooltip: 'Parse Quick Add',
+                    icon: const Icon(Icons.auto_fix_high, size: 18, color: TempoColors.indigo500),
+                    onPressed: () {
+                      final raw = _quickAdd.text.trim();
+                      if (raw.isEmpty) return;
+                      final parsed = TempoQuickParser.parse(raw, referenceLocal: _start);
+                      setState(() {
+                        _title.text = parsed.title;
+                        _start = parsed.startLocal;
+                        _end = parsed.endLocal;
+                        if (parsed.category != null) _category = parsed.category!;
+                        if (parsed.colorHex != null) _customEventColor = TempoColorStore.parseHexColor(parsed.colorHex!);
+                        if (parsed.priority != null) _taskPriority = parsed.priority!;
+                        if (parsed.location != null) _location.text = parsed.location!;
+                        if (parsed.recurrence != null) _recurrence = parsed.recurrence!;
+                        _titleError = null;
+                      });
+                    },
+                  ),
+                ),
+                onSubmitted: (raw) {
+                  if (raw.trim().isEmpty) return;
+                  final parsed = TempoQuickParser.parse(raw, referenceLocal: _start);
+                  setState(() {
+                    _title.text = parsed.title;
+                    _start = parsed.startLocal;
+                    _end = parsed.endLocal;
+                    if (parsed.category != null) _category = parsed.category!;
+                    if (parsed.colorHex != null) _customEventColor = TempoColorStore.parseHexColor(parsed.colorHex!);
+                    if (parsed.priority != null) _taskPriority = parsed.priority!;
+                    if (parsed.location != null) _location.text = parsed.location!;
+                    if (parsed.recurrence != null) _recurrence = parsed.recurrence!;
+                    _titleError = null;
+                  });
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _title,
-              decoration: InputDecoration(labelText: 'Title', errorText: _titleError),
+              decoration: InputDecoration(
+                labelText: _createMode == 'task' ? 'Task title' : 'Title',
+                errorText: _titleError,
+              ),
               onChanged: (_) {
                 if (_titleError != null) setState(() => _titleError = null);
               },
             ),
             const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final mins in const [15, 30, 45, 60, 90, 120])
+                  ChoiceChip(
+                    label: Text(
+                      mins == 60 ? '1h' : (mins == 90 ? '1.5h' : (mins == 120 ? '2h' : '${mins}m')),
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    selected: durMins == mins,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) {
+                      setState(() => _end = _start.add(Duration(minutes: mins)));
+                      widget.onDurationPicked?.call(mins);
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (_createMode == 'task' && isCreating) ...[
+              DropdownButtonFormField<String>(
+                value: _taskPriority,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Priority'),
+                items: const [
+                  DropdownMenuItem(value: 'P1', child: Text('P1 (High)')),
+                  DropdownMenuItem(value: 'P2', child: Text('P2 (Medium)')),
+                  DropdownMenuItem(value: 'P3', child: Text('P3 (Low)')),
+                  DropdownMenuItem(value: 'P4', child: Text('P4 (Lowest)')),
+                ],
+                onChanged: (v) => setState(() => _taskPriority = v ?? 'P2'),
+              ),
+              const SizedBox(height: 8),
+            ] else ...[
             TextField(controller: _location, decoration: const InputDecoration(labelText: 'Location / Link (optional)')),
             const SizedBox(height: 8),
             TextField(controller: _notes, maxLines: 2, decoration: const InputDecoration(labelText: 'Notes (optional)')),
@@ -2929,6 +4620,7 @@ class _EventDialogState extends State<_EventDialog> {
                 ),
               ],
             ),
+            ],
             const SizedBox(height: 8),
             DropdownButtonFormField<String>(
               value: _recurrence,
@@ -2937,20 +4629,70 @@ class _EventDialogState extends State<_EventDialog> {
               items: [for (final r in recurrences) DropdownMenuItem(value: r, child: Text(_cap(r)))],
               onChanged: (v) => setState(() => _recurrence = v ?? 'none'),
             ),
-            const SizedBox(height: 8),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Start'),
-              trailing: Text(DateFormat('MMM d, jm').format(_start)),
-              onTap: _pickStart,
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('End'),
-              trailing: Text(DateFormat('MMM d, jm').format(_end)),
-              onTap: _pickEnd,
-            ),
+            if (!(_createMode == 'task' && isCreating)) ...[
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('All-day event', style: TextStyle(fontSize: 13)),
+                value: _isAllDay,
+                onChanged: (v) => setState(() => _isAllDay = v),
+              ),
+              if (!_isAllDay) ...[
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('Start'),
+                  trailing: Text(DateFormat('MMM d, jm').format(_start)),
+                  onTap: _pickStart,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('End'),
+                  trailing: Text(DateFormat('MMM d, jm').format(_end)),
+                  onTap: _pickEnd,
+                ),
+              ],
+              const SizedBox(height: 6),
+              DropdownButtonFormField<int?>(
+                value: NotificationService.reminderPresets.contains(_reminderMins) ? _reminderMins : 30,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Reminder (Google Calendar style)'),
+                items: [
+                  for (final mins in NotificationService.reminderPresets)
+                    DropdownMenuItem<int?>(
+                      value: mins,
+                      child: Text(NotificationService.formatReminderLabel(mins)),
+                    ),
+                ],
+                onChanged: (v) => setState(() => _reminderMins = v),
+              ),
+              if (_reminderMins != null) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      avatar: const Icon(Icons.notifications_active_outlined, size: 15),
+                      label: const Text('Notification', style: TextStyle(fontSize: 12)),
+                      selected: _reminderMode == 'notification',
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setState(() => _reminderMode = 'notification'),
+                    ),
+                    ChoiceChip(
+                      avatar: const Icon(Icons.alarm, size: 15, color: TempoColors.rose500),
+                      label: const Text('Alarm', style: TextStyle(fontSize: 12)),
+                      selected: _reminderMode == 'alarm',
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setState(() => _reminderMode = 'alarm'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
           ],
+        ),
         ),
       ),
       actions: [
@@ -2973,24 +4715,47 @@ class _EventDialogState extends State<_EventDialog> {
             }
             final safeEnd = _end.isAfter(_start) ? _end : _start.add(const Duration(hours: 1));
             if (widget.existing == null) {
-              final newId = await widget.service.addEvent(
-                title: t,
-                startLocal: _start,
-                endLocal: safeEnd,
-                category: _category,
-                location: _location.text.trim(),
-                notes: _notes.text.trim(),
-                recurrence: _recurrence,
-              );
-              if (_customEventColor != null) {
-                await TempoColorStore.instance.setEventColor(newId, _customEventColor);
+              if (_createMode == 'task') {
+                final taskMins = safeEnd.difference(_start).inMinutes.clamp(15, 240);
+                await widget.service.addTask(
+                  t,
+                  mins: taskMins,
+                  priority: _taskPriority,
+                  recurrence: _recurrence,
+                  category: _category,
+                );
+              } else {
+                final hex = _customEventColor != null ? TempoColorStore.toHex(_customEventColor!) : null;
+                final newId = await widget.service.addEvent(
+                  title: t,
+                  startLocal: _start,
+                  endLocal: safeEnd,
+                  category: _createMode == 'focus' ? 'focus' : _category,
+                  colorHex: hex,
+                  reminderMins: _reminderMins,
+                  reminderMode: _reminderMode,
+                  isAllDay: _isAllDay,
+                  location: _location.text.trim(),
+                  notes: _notes.text.trim(),
+                  recurrence: _recurrence,
+                );
+                if (_customEventColor != null) {
+                  await TempoColorStore.instance.setEventColor(newId, _customEventColor);
+                }
               }
             } else {
+              final hex = _customEventColor != null ? TempoColorStore.toHex(_customEventColor!) : null;
               await widget.service.updateEvent(widget.existing!.copyWith(
                 title: t,
                 startAt: _start.toUtc(),
                 endAt: safeEnd.toUtc(),
                 category: _category,
+                colorHex: hex,
+                clearColorHex: hex == null,
+                reminderMins: _reminderMins,
+                clearReminder: _reminderMins == null,
+                reminderMode: _reminderMode,
+                isAllDay: _isAllDay,
                 location: _location.text.trim(),
                 notes: _notes.text.trim(),
                 recurrence: _recurrence,

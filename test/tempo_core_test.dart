@@ -7,6 +7,9 @@ import 'package:tempo_calendar/services/notification_service.dart';
 import 'package:tempo_calendar/services/report_engine.dart';
 import 'package:tempo_calendar/main.dart';
 import 'package:tempo_calendar/ui/tempo_theme.dart';
+import 'package:tempo_calendar/services/quick_add_parser.dart';
+import 'package:tempo_calendar/services/ics_codec.dart';
+import 'package:tempo_calendar/services/schedule_analyzer.dart';
 
 void main() {
   group('Models & Date Parsing', () {
@@ -451,6 +454,310 @@ void main() {
       expect(a.col != b.col, isTrue);
       expect(c.colCount, 1);
       expect(c.col, 0);
+    });
+
+    test('CalendarGridHelper.snapMinutes snaps to 15-min increments and clamps bounds', () {
+      expect(CalendarGridHelper.snapMinutes(0), 0);
+      expect(CalendarGridHelper.snapMinutes(7), 0);
+      expect(CalendarGridHelper.snapMinutes(8), 15);
+      expect(CalendarGridHelper.snapMinutes(68), 75);
+      expect(CalendarGridHelper.snapMinutes(-40), 0);
+      expect(CalendarGridHelper.snapMinutes(25 * 60), 24 * 60 - 15);
+    });
+
+    test('CalendarGridHelper.findNextUp detects active, upcoming, and ignores past or hidden events', () {
+      final now = DateTime(2027, 1, 4, 10, 15);
+      final past = TempoEvent(
+        id: 'p1',
+        title: 'Early Standup',
+        startAt: DateTime(2027, 1, 4, 8, 0).toUtc(),
+        endAt: DateTime(2027, 1, 4, 9, 0).toUtc(),
+        tz: 'UTC',
+        category: 'meeting',
+        updatedAt: now.toUtc(),
+      );
+      final active = TempoEvent(
+        id: 'a1',
+        title: 'Deep Work',
+        startAt: DateTime(2027, 1, 4, 10, 0).toUtc(),
+        endAt: DateTime(2027, 1, 4, 11, 0).toUtc(),
+        tz: 'UTC',
+        category: 'focus',
+        updatedAt: now.toUtc(),
+      );
+      final upcoming = TempoEvent(
+        id: 'u1',
+        title: 'Design Sync',
+        startAt: DateTime(2027, 1, 4, 11, 30).toUtc(),
+        endAt: DateTime(2027, 1, 4, 12, 30).toUtc(),
+        tz: 'UTC',
+        category: 'work',
+        updatedAt: now.toUtc(),
+      );
+
+      // Active event takes priority
+      final r1 = CalendarGridHelper.findNextUp([past, active, upcoming], now);
+      expect(r1, isNotNull);
+      expect(r1!.isNow, isTrue);
+      expect(r1.occurrence.event.id, 'a1');
+      expect(r1.badgeText, '45m left');
+
+      // Hiding active category surfaces upcoming
+      final r2 = CalendarGridHelper.findNextUp([past, active, upcoming], now, hiddenCategories: {'focus'});
+      expect(r2, isNotNull);
+      expect(r2!.isNow, isFalse);
+      expect(r2.occurrence.event.id, 'u1');
+      expect(r2.badgeText, 'in 1h 15m');
+
+      // Only past event returns null
+      expect(CalendarGridHelper.findNextUp([past], now), isNull);
+    });
+  });
+
+  group('v4.3.0 Security, Bug Fixes & New Engines', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      TempoColorStore.instance.resetInMemoryForTest();
+    });
+
+    test('isValidSupabaseUrl rejects userInfo credentials and accepts IPv6 loopback', () {
+      expect(isValidSupabaseUrl('https://user:pass@example.supabase.co'), isFalse);
+      expect(isValidSupabaseUrl('http://[::1]:54321'), isTrue);
+      expect(isValidSupabaseUrl('http://example.com'), isFalse);
+      expect(isValidSupabaseUrl('https://sgygeocmeefmbygwktmw.supabase.co'), isTrue);
+    });
+
+    test('TempoColorStore.parseHexColor rejects signed ints and scopes overrides by userId', () async {
+      expect(TempoColorStore.parseHexColor('+12345'), isNull);
+      expect(TempoColorStore.parseHexColor('-12345'), isNull);
+      expect(TempoColorStore.parseHexColor('#FF3366'), const Color(0xFFFF3366));
+      expect(TempoColorStore.parseHexColor('#0f8'), const Color(0xFF00FF88));
+
+      await TempoColorStore.instance.load(force: true, userId: 'user-a');
+      await TempoColorStore.instance.setEventColor('ev-1', const Color(0xFF10B981));
+      expect(TempoColorStore.instance.eventColorOverride('ev-1'), const Color(0xFF10B981));
+
+      await TempoColorStore.instance.load(force: true, userId: 'user-b');
+      expect(TempoColorStore.instance.eventColorOverride('ev-1'), isNull);
+    });
+
+    test('CalendarGridHelper.occurrencesForDay renders overnight and multi-day events on subsequent days', () {
+      final day1 = DateTime(2026, 6, 15, 22, 0);
+      final day2 = DateTime(2026, 6, 16, 2, 0);
+      final ev = TempoEvent(
+        id: 'overnight-1',
+        title: 'Late Night Deploy',
+        startAt: day1.toUtc(),
+        endAt: day2.toUtc(),
+        tz: 'UTC',
+        updatedAt: day1.toUtc(),
+      );
+      final occsDay1 = CalendarGridHelper.occurrencesForDay([ev], DateTime(2026, 6, 15));
+      final occsDay2 = CalendarGridHelper.occurrencesForDay([ev], DateTime(2026, 6, 16));
+      expect(occsDay1.length, 1);
+      expect(occsDay1.first.startMinutes, 22 * 60);
+      expect(occsDay2.length, 1);
+      expect(occsDay2.first.startMinutes, 0);
+      expect(occsDay2.first.endMinutes, 120);
+    });
+
+    test('TempoQuickParser extracts date, time, duration, category, hex color, location, priority, recurrence', () {
+      final ref = DateTime(2026, 12, 29, 9, 0);
+      final parsed = TempoQuickParser.parse(
+        'Deep Work tomorrow 4pm 90m #focus #8B5CF6 @Desk !P1',
+        referenceLocal: ref,
+      );
+      expect(parsed.title, 'Deep Work');
+      expect(parsed.startLocal, DateTime(2026, 12, 30, 16, 0));
+      expect(parsed.endLocal, DateTime(2026, 12, 30, 17, 30));
+      expect(parsed.durationMins, 90);
+      expect(parsed.category, 'focus');
+      expect(parsed.colorHex, '#8B5CF6');
+      expect(parsed.location, 'Desk');
+      expect(parsed.priority, 'P1');
+
+      final range = TempoQuickParser.parse('Sync 10:30am-11:15am daily', referenceLocal: ref);
+      expect(range.startLocal, DateTime(2026, 12, 29, 10, 30));
+      expect(range.endLocal, DateTime(2026, 12, 29, 11, 15));
+      expect(range.recurrence, 'daily');
+    });
+
+    test('TempoIcsCodec exports RFC 5545 VCALENDAR with events, RRULE, COLOR, and focus logs', () {
+      final ev = TempoEvent(
+        id: 'ics-1',
+        title: 'Build, Test; Ship',
+        startAt: DateTime.utc(2026, 12, 29, 10, 0),
+        endAt: DateTime.utc(2026, 12, 29, 11, 30),
+        tz: 'UTC',
+        category: 'work',
+        colorHex: '#0EA5E9',
+        recurrence: 'weekly',
+        updatedAt: DateTime.utc(2026, 12, 29, 9, 0),
+      );
+      final log = FocusLog(
+        id: 'fl-1',
+        title: 'Algorithm Drill',
+        loggedDate: DateTime(2026, 12, 29),
+        minutes: 45,
+        category: 'study',
+        updatedAt: DateTime.utc(2026, 12, 29, 12, 0),
+      );
+      final ics = TempoIcsCodec.exportCalendar(events: [ev], focusLogs: [log], includeFocusLogs: true);
+      expect(ics, contains('BEGIN:VCALENDAR'));
+      expect(ics, contains(r'SUMMARY:Build\, Test\; Ship'));
+      expect(ics, contains('COLOR:#0EA5E9'));
+      expect(ics, contains('RRULE:FREQ=WEEKLY'));
+      expect(ics, contains('[Focus 45m] Algorithm Drill'));
+      expect(ics, contains('END:VCALENDAR'));
+    });
+
+    test('AuthSyncService.splitEvent divides a 90m block into two 40m sessions with 10m break and preserves colorHex', () async {
+      final service = AuthSyncService();
+      await service.initLocal(supabaseReady: false);
+      final start = DateTime(2026, 12, 29, 14, 0);
+      final id = await service.addEvent(
+        title: 'System Design',
+        startLocal: start,
+        endLocal: start.add(const Duration(minutes: 90)),
+        category: 'study',
+        colorHex: '#EC4899',
+      );
+      final ev = service.events.firstWhere((e) => e.id == id);
+      final part2Id = await service.splitEvent(ev, breakMins: 10);
+      expect(part2Id, isNotNull);
+      expect(service.events.length, 2);
+      final p1 = service.events.firstWhere((e) => e.id == id);
+      final p2 = service.events.firstWhere((e) => e.id == part2Id);
+      expect(p1.title, 'System Design (Part 1)');
+      expect(p2.title, 'System Design (Part 2)');
+      expect(p1.endAt.difference(p1.startAt).inMinutes, 40);
+      expect(p2.startAt.difference(p1.endAt).inMinutes, 10);
+      expect(p2.endAt.difference(p2.startAt).inMinutes, 40);
+      expect(p2.colorHex, '#EC4899');
+    });
+
+    test('TempoEvent defaults to 30m notification reminder and supports alarm mode, all-day, and completion', () {
+      final now = DateTime.utc(2026, 12, 29, 10, 0);
+      final ev = TempoEvent(
+        id: 'rem-1',
+        title: 'Flight Check-in',
+        startAt: now,
+        endAt: now.add(const Duration(minutes: 45)),
+        tz: 'UTC',
+        reminderMins: 30,
+        reminderMode: 'alarm',
+        isAllDay: true,
+        completed: true,
+        updatedAt: now,
+      );
+      final json = ev.toJson();
+      expect(json['reminder_mins'], 30);
+      expect(json['reminder_mode'], 'alarm');
+      expect(json['is_all_day'], isTrue);
+      expect(json['completed'], isTrue);
+      final roundTrip = TempoEvent.fromJson(json);
+      expect(roundTrip.reminderMins, 30);
+      expect(roundTrip.reminderMode, 'alarm');
+      expect(roundTrip.isAllDay, isTrue);
+      expect(roundTrip.completed, isTrue);
+    });
+
+    test('CalendarGridHelper supports weekdays & monthly recurrence and nextQuarterHour rounding', () {
+      expect(CalendarGridHelper.nextQuarterHour(DateTime(2026, 12, 29, 14, 7)), DateTime(2026, 12, 29, 14, 15));
+      expect(CalendarGridHelper.nextQuarterHour(DateTime(2026, 12, 29, 14, 15)), DateTime(2026, 12, 29, 14, 30));
+      expect(CalendarGridHelper.nextQuarterHour(DateTime(2026, 12, 29, 14, 46)), DateTime(2026, 12, 29, 15, 0));
+
+      final mon = DateTime(2026, 6, 1, 9, 0); // Monday
+      final weekdayEv = TempoEvent(
+        id: 'wd-1',
+        title: 'Standup',
+        startAt: mon.toUtc(),
+        endAt: mon.add(const Duration(minutes: 15)).toUtc(),
+        tz: 'UTC',
+        recurrence: 'weekdays',
+        updatedAt: mon.toUtc(),
+      );
+      expect(CalendarGridHelper.occurrencesForDay([weekdayEv], DateTime(2026, 6, 5)).length, 1); // Fri
+      expect(CalendarGridHelper.occurrencesForDay([weekdayEv], DateTime(2026, 6, 6)), isEmpty); // Sat
+      expect(CalendarGridHelper.occurrencesForDay([weekdayEv], DateTime(2026, 6, 7)), isEmpty); // Sun
+    });
+
+    test('AuthSyncService.duplicateEvent & findNextFreeSlot work without overlapping busy blocks', () async {
+      final service = AuthSyncService();
+      await service.initLocal(supabaseReady: false);
+      final futureDay = DateTime(2027, 1, 15);
+      final id = await service.addEvent(
+        title: 'Morning Block',
+        startLocal: DateTime(2027, 1, 15, 9, 0),
+        endLocal: DateTime(2027, 1, 15, 10, 0),
+        reminderMins: 15,
+        reminderMode: 'alarm',
+      );
+      final orig = service.events.firstWhere((e) => e.id == id);
+      final copyId = await service.duplicateEvent(orig);
+      final copy = service.events.firstWhere((e) => e.id == copyId);
+      expect(copy.title, 'Morning Block (Copy)');
+      expect(copy.reminderMode, 'alarm');
+      expect(copy.reminderMins, 15);
+
+      final slot = service.findNextFreeSlot(futureDay, durationMins: 30, bufferMins: 0);
+      // 9-10 and 10-11 are occupied -> next free slot is 11:00
+      expect(slot.hour, 11);
+      expect(slot.minute, 0);
+    });
+
+    test('ScheduleAnalyzer finds free slots between classes, detects conflicts, and exports AI snapshot', () {
+      final day = DateTime(2026, 12, 30);
+      final ev1 = TempoEvent(
+        id: 'c1',
+        title: 'Morning Class',
+        startAt: DateTime(2026, 12, 30, 9, 0).toUtc(),
+        endAt: DateTime(2026, 12, 30, 10, 30).toUtc(),
+        category: 'study',
+        tz: 'UTC',
+        updatedAt: day,
+      );
+      final ev2 = TempoEvent(
+        id: 'c2',
+        title: 'Lab Overlap',
+        startAt: DateTime(2026, 12, 30, 10, 0).toUtc(),
+        endAt: DateTime(2026, 12, 30, 11, 30).toUtc(),
+        category: 'study',
+        tz: 'UTC',
+        updatedAt: day,
+      );
+      final ev3 = TempoEvent(
+        id: 'c3',
+        title: 'Evening Seminar',
+        startAt: DateTime(2026, 12, 30, 15, 0).toUtc(),
+        endAt: DateTime(2026, 12, 30, 16, 0).toUtc(),
+        category: 'work',
+        tz: 'UTC',
+        updatedAt: day,
+      );
+
+      final slots = ScheduleAnalyzer.freeSlotsForDay(events: [ev1, ev2, ev3], day: day);
+      // 08:00-09:00 (60m), 11:30-15:00 (210m), 16:00-22:00 (360m)
+      expect(slots.length, 3);
+      expect(slots[0].minutes, 60);
+      expect(slots[1].minutes, 210);
+      expect(slots[2].minutes, 360);
+
+      final analysis = ScheduleAnalyzer.analyzeRange(events: [ev1, ev2, ev3], startDay: day, days: 1);
+      expect(analysis.conflicts.length, 1);
+      expect(analysis.conflicts.first.overlapMinutes, 30);
+      expect(analysis.longestFreeSlotToday?.minutes, 360);
+      expect(analysis.deepWorkPercent, 100);
+
+      final snap = ScheduleAnalyzer.buildAiPlanningSnapshot(
+        events: [ev1, ev2, ev3],
+        tasks: [TempoTask(id: 't1', title: 'Finish Assignment', durationMins: 45, priority: 'P1', mit: true, createdAt: day, updatedAt: day)],
+        now: day,
+        days: 1,
+      );
+      expect(snap.contains('Finish Assignment'), isTrue);
+      expect(snap.contains('apply_schedule_plan'), isTrue);
+      expect(snap.contains('free_slots'), isTrue);
     });
   });
 }

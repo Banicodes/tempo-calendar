@@ -17,13 +17,27 @@ class NotificationService {
   int _syncGen = 0;
   int _instantCounter = 0;
   Future<void> _queue = Future.value();
+  final List<Timer> _linuxTimers = [];
   String localTzName = 'UTC';
 
   static const _focusChannelId = 'tempo_focus';
   static const _eventChannelId = 'tempo_event_reminders';
+  static const _alarmChannelId = 'tempo_event_alarms';
   static const _pomoEndId = 0x3fffffff; // Reserved single ID for Pomodoro end notification
   static const _maxEventId = 0x3ffffffe; // 0..0x3ffffffe reserved for event reminders
   static const _horizonDays = 30;
+
+  /// Standard reminder lead-time presets (Google Calendar style, 30m default).
+  static const List<int?> reminderPresets = [null, 0, 5, 10, 15, 30, 60, 1440];
+
+  static String formatReminderLabel(int? mins) {
+    if (mins == null) return 'None';
+    if (mins == 0) return 'At start';
+    if (mins < 60) return '$mins min before';
+    if (mins == 60) return '1 hour before';
+    if (mins < 1440) return '${mins ~/ 60}h before';
+    return '1 day before';
+  }
 
   Future<void> _enqueue(Future<void> Function() task) {
     final next = _queue.then((_) => task()).catchError((_) {});
@@ -123,8 +137,17 @@ class NotificationService {
         await android?.createNotificationChannel(const AndroidNotificationChannel(
           _eventChannelId,
           'Tempo Event Reminders',
-          description: 'Upcoming scheduled calendar reminders',
+          description: 'Upcoming scheduled calendar reminders (default 30 min before)',
+          importance: Importance.high,
+        ));
+        await android?.createNotificationChannel(const AndroidNotificationChannel(
+          _alarmChannelId,
+          'Tempo Event Alarms',
+          description: 'High-priority full-screen alarm alerts for critical events',
           importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+          audioAttributesUsage: AudioAttributesUsage.alarm,
         ));
       }
       _initialized = true;
@@ -146,20 +169,46 @@ class NotificationService {
     } catch (_) {}
   }
 
-  Future<void> showNow({required String title, required String body}) async {
+  NotificationDetails _detailsForMode({required bool isAlarm}) {
+    if (isAlarm) {
+      return NotificationDetails(
+        android: const AndroidNotificationDetails(
+          _alarmChannelId,
+          'Tempo Event Alarms',
+          channelDescription: 'High-priority full-screen alarm alerts for critical events',
+          importance: Importance.max,
+          priority: Priority.max,
+          category: AndroidNotificationCategory.alarm,
+          audioAttributesUsage: AudioAttributesUsage.alarm,
+          fullScreenIntent: true,
+          autoCancel: false,
+          playSound: true,
+          enableVibration: true,
+        ),
+        linux: LinuxNotificationDetails(
+          urgency: LinuxNotificationUrgency.critical,
+          sound: ThemeLinuxSound('alarm-clock-elapsed'),
+        ),
+      );
+    }
+    return const NotificationDetails(
+      android: AndroidNotificationDetails(
+        _eventChannelId,
+        'Tempo Event Reminders',
+        channelDescription: 'Upcoming scheduled calendar reminders',
+        importance: Importance.high,
+        priority: Priority.high,
+      ),
+      linux: LinuxNotificationDetails(
+        urgency: LinuxNotificationUrgency.normal,
+      ),
+    );
+  }
+
+  Future<void> showNow({required String title, required String body, bool asAlarm = false}) async {
     if (!_initialized) return;
     try {
-      const details = NotificationDetails(
-        android: AndroidNotificationDetails(
-          _focusChannelId,
-          'Tempo Focus Alerts',
-          channelDescription: 'Focus timer completions and instant alerts',
-          importance: Importance.high,
-          priority: Priority.high,
-        ),
-        linux: LinuxNotificationDetails(),
-      );
-      await _plugin.show(_instantId(), title, body, details);
+      await _plugin.show(_instantId(), title, body, _detailsForMode(isAlarm: asAlarm));
     } catch (_) {}
   }
 
@@ -221,8 +270,16 @@ class NotificationService {
     });
   }
 
+  void _clearLinuxTimers() {
+    for (final t in _linuxTimers) {
+      t.cancel();
+    }
+    _linuxTimers.clear();
+  }
+
   Future<void> cancelAll() {
     _syncGen++;
+    _clearLinuxTimers();
     return _enqueue(() async {
       if (!_initialized) return;
       try {
@@ -231,30 +288,55 @@ class NotificationService {
     });
   }
 
-  Future<void> syncEventReminders(List<TempoEvent> events, {int minutesBefore = 10}) {
+  /// Syncs per-event reminders & alarms across Android (`zonedSchedule`) and Linux desktop timers.
+  Future<void> syncEventReminders(List<TempoEvent> events) {
     final gen = ++_syncGen;
     return _enqueue(() async {
-      if (!_initialized || !Platform.isAndroid) return;
+      if (!_initialized) return;
       if (gen != _syncGen) return;
 
       final now = DateTime.now();
       final horizon = now.add(const Duration(days: _horizonDays));
-      final expanded = <({TempoEvent occ, String key})>[];
+      final expanded = <({TempoEvent occ, String key, DateTime fireAt, int minsBefore, bool isAlarm})>[];
 
       for (final ev in events) {
-        if (ev.deleted) continue;
-        final occs = ev.expandOccurrences(now, horizon.add(Duration(minutes: minutesBefore)), maxCount: 64);
+        if (ev.deleted || ev.completed || ev.reminderMins == null) continue;
+        final minsBefore = ev.reminderMins!.clamp(0, 10080);
+        final isAlarm = ev.reminderMode == 'alarm';
+        final occs = ev.expandOccurrences(now, horizon.add(Duration(minutes: minsBefore)), maxCount: 64);
         for (final occ in occs) {
-          final fireAt = occ.startAt.toLocal().subtract(Duration(minutes: minutesBefore));
+          final fireAt = occ.startAt.toLocal().subtract(Duration(minutes: minsBefore));
           if (fireAt.isAfter(now) && fireAt.isBefore(horizon)) {
             final key = ev.recurrence.trim().toLowerCase() == 'none' ? ev.id : '${ev.id}:${occ.startAt.toIso8601String()}';
-            expanded.add((occ: occ, key: key));
+            expanded.add((occ: occ, key: key, fireAt: fireAt, minsBefore: minsBefore, isAlarm: isAlarm));
           }
         }
       }
-      expanded.sort((a, b) => a.occ.startAt.compareTo(b.occ.startAt));
+      expanded.sort((a, b) => a.fireAt.compareTo(b.fireAt));
 
       final capped = expanded.take(64).toList();
+
+      if (Platform.isLinux) {
+        _clearLinuxTimers();
+        final linuxHorizon = now.add(const Duration(hours: 24));
+        for (final item in capped) {
+          if (item.fireAt.isAfter(linuxHorizon)) break;
+          final delay = item.fireAt.difference(DateTime.now());
+          if (delay <= Duration.zero) continue;
+          final timer = Timer(delay, () {
+            if (gen != _syncGen) return;
+            final prefix = item.isAlarm ? 'ALARM' : 'Reminder';
+            final timing = item.minsBefore == 0 ? 'Starting now' : 'Starts in ${item.minsBefore} min';
+            final body = '$timing${item.occ.location.isNotEmpty ? " · ${item.occ.location}" : ""}';
+            unawaited(showNow(title: '$prefix: ${item.occ.title}', body: body, asAlarm: item.isAlarm));
+          });
+          _linuxTimers.add(timer);
+        }
+        return;
+      }
+
+      if (!Platform.isAndroid) return;
+
       final desiredIds = capped.map((e) => stableEventId(e.key)).toSet();
 
       try {
@@ -270,12 +352,24 @@ class NotificationService {
 
       for (final item in capped) {
         if (gen != _syncGen) return;
-        await _scheduleOccurrence(item.occ, item.key, minutesBefore: minutesBefore, expectedGen: gen);
+        await _scheduleOccurrence(
+          item.occ,
+          item.key,
+          minutesBefore: item.minsBefore,
+          isAlarm: item.isAlarm,
+          expectedGen: gen,
+        );
       }
     });
   }
 
-  Future<void> _scheduleOccurrence(TempoEvent ev, String key, {int minutesBefore = 10, int? expectedGen}) async {
+  Future<void> _scheduleOccurrence(
+    TempoEvent ev,
+    String key, {
+    required int minutesBefore,
+    required bool isAlarm,
+    int? expectedGen,
+  }) async {
     if (!_initialized || !Platform.isAndroid) return;
     if (expectedGen != null && expectedGen != _syncGen) return;
     final fireAt = ev.startAt.toLocal().subtract(Duration(minutes: minutesBefore));
@@ -286,20 +380,14 @@ class NotificationService {
 
     final scheduled = tz.TZDateTime.from(fireAt, tz.local);
     final id = stableEventId(key);
-    const details = NotificationDetails(
-      android: AndroidNotificationDetails(
-        _eventChannelId,
-        'Tempo Event Reminders',
-        channelDescription: 'Upcoming scheduled calendar reminders',
-        importance: Importance.max,
-        priority: Priority.high,
-      ),
-    );
-    final body = 'Starts in $minutesBefore min${ev.location.isNotEmpty ? " · ${ev.location}" : ""}';
+    final details = _detailsForMode(isAlarm: isAlarm);
+    final title = isAlarm ? 'ALARM: ${ev.title}' : 'Upcoming: ${ev.title}';
+    final timing = minutesBefore == 0 ? 'Starting now' : 'Starts in $minutesBefore min';
+    final body = '$timing${ev.location.isNotEmpty ? " · ${ev.location}" : ""}';
     try {
       await _plugin.zonedSchedule(
         id,
-        'Upcoming: ${ev.title}',
+        title,
         body,
         scheduled,
         details,
@@ -311,7 +399,7 @@ class NotificationService {
       try {
         await _plugin.zonedSchedule(
           id,
-          'Upcoming: ${ev.title}',
+          title,
           body,
           scheduled,
           details,

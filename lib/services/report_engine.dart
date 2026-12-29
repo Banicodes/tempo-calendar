@@ -53,9 +53,12 @@ class ReportEngine {
             final clippedEnd = upperBound != null && occEnd.isAfter(upperBound) ? upperBound : occEnd;
             if (!clippedEnd.isAfter(cursor)) continue;
 
-            while (cursor.isBefore(clippedEnd)) {
+            var safetyCounter = 0;
+            while (cursor.isBefore(clippedEnd) && safetyCounter < 4000) {
+              safetyCounter++;
               final nextMidnight = DateTime(cursor.year, cursor.month, cursor.day + 1);
               final segEnd = nextMidnight.isBefore(clippedEnd) ? nextMidnight : clippedEnd;
+              if (!segEnd.isAfter(cursor)) break;
               final hrs = segEnd.difference(cursor).inSeconds / 3600.0;
               if (hrs > 0 && hrs.isFinite) {
                 final key = cfg.groupBy == 'weekday'

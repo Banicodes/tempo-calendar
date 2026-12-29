@@ -10,12 +10,16 @@ import 'ui/home_shell.dart';
 import 'ui/tempo_theme.dart';
 
 /// Enforces HTTPS for remote Supabase URLs while allowing local loopback dev servers.
+/// Rejects embedded userInfo credentials and non-loopback HTTP hosts.
 bool isValidSupabaseUrl(String raw) {
   final uri = Uri.tryParse(raw.trim());
-  if (uri == null || uri.host.isEmpty) return false;
+  if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
   if (uri.scheme == 'https') return true;
-  if (uri.scheme == 'http' && (uri.host == 'localhost' || uri.host == '127.0.0.1')) {
-    return true;
+  if (uri.scheme == 'http') {
+    final host = uri.host.toLowerCase();
+    if (host == 'localhost' || host == '127.0.0.1' || host == '::1') {
+      return true;
+    }
   }
   return false;
 }
@@ -23,10 +27,10 @@ bool isValidSupabaseUrl(String raw) {
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 
-/// Exposes the derived tempo-ai Edge Function URL (if SUPABASE_URL is configured).
+/// Exposes the derived tempo-ai Edge Function URL (only if SUPABASE_URL passes validation).
 String get tempoAiEndpointUrl {
+  if (!isValidSupabaseUrl(_supabaseUrl)) return '';
   final base = _supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-  if (base.isEmpty) return '';
   return '$base/functions/v1/tempo-ai';
 }
 

@@ -9,13 +9,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
 import 'notification_service.dart';
+import '../ui/tempo_theme.dart';
 
 class AuthSyncService extends ChangeNotifier {
   static const _uuid = Uuid();
   static const _cachePrefix = 'tempo_cache_v4_';
   static const _outboxPrefix = 'tempo_outbox_v4_';
   static const _validPriorities = {'P1', 'P2', 'P3', 'P4'};
-  static const _validRecurrences = {'none', 'daily', 'weekly'};
+  static const _validRecurrences = {'none', 'daily', 'weekdays', 'weekly', 'monthly'};
   static final _invisibleRe = RegExp(r'[\u0000-\u001F\u007F\u00A0\u200B-\u200F\u2028-\u202F\u2060\u2800\u3164\uFEFF\s]+');
   static const _pageSize = 1000;
   static const _maxPages = 20;
@@ -129,6 +130,7 @@ class AuthSyncService extends ChangeNotifier {
     onlineEnabled = supabaseReady;
     _lastSignedInUserId = userId;
     await _loadLocalCache();
+    await TempoColorStore.instance.load(force: true, userId: userId);
     await resetRecurringTasksIfNeeded(pushRemote: false);
     unawaited(NotificationService.instance.syncEventReminders(events));
   }
@@ -144,6 +146,7 @@ class AuthSyncService extends ChangeNotifier {
         final newUid = userId;
         _lastSignedInUserId = newUid;
         await _loadLocalCache();
+        await TempoColorStore.instance.load(force: true, userId: newUid);
         if (_disposed || userId != newUid) return;
         await _migrateLocalOfflineDataIfAny();
         if (_disposed || userId != newUid) return;
@@ -560,6 +563,7 @@ class AuthSyncService extends ChangeNotifier {
         }
         // Reload local offline cache so tapping "Continue Offline" never overwrites earlier local items!
         await _loadLocalCache();
+        await TempoColorStore.instance.load(force: true, userId: null);
         if (!_disposed && !isSignedIn) {
           unawaited(NotificationService.instance.syncEventReminders(events));
           notifyListeners();
@@ -1083,6 +1087,11 @@ class AuthSyncService extends ChangeNotifier {
     required DateTime startLocal,
     required DateTime endLocal,
     String category = 'focus',
+    String? colorHex,
+    int? reminderMins = 30,
+    String reminderMode = 'notification',
+    bool isAllDay = false,
+    bool completed = false,
     String location = '',
     String notes = '',
     String recurrence = 'none',
@@ -1098,6 +1107,11 @@ class AuthSyncService extends ChangeNotifier {
       endAt: safeEnd.toUtc(),
       tz: _clampNonEmpty(NotificationService.instance.localTzName, 64, 'UTC'),
       category: _clampNonEmpty(category, 40, 'focus'),
+      colorHex: normalizeColorHex(colorHex),
+      reminderMins: reminderMins?.clamp(0, 10080),
+      reminderMode: reminderMode == 'alarm' ? 'alarm' : 'notification',
+      isAllDay: isAllDay,
+      completed: completed,
       location: _clamp(location, 200),
       notes: _clamp(notes, 4000),
       recurrence: _normRecurrence(recurrence),
@@ -1139,9 +1153,94 @@ class AuthSyncService extends ChangeNotifier {
   Future<void> deleteEvent(TempoEvent ev) async {
     events = events.where((x) => x.id != ev.id).toList();
     notifyListeners();
+    unawaited(TempoColorStore.instance.pruneDeletedEvent(ev.id));
     unawaited(NotificationService.instance.cancelEventReminder(ev.id));
     unawaited(NotificationService.instance.syncEventReminders(events));
     await _enqueueDelete('tempo_events', ev.id);
+  }
+
+  /// Splits a long event (>= 45m) into two back-to-back sessions separated by [breakMins].
+  /// Duplicates an existing event (offset by +1 hour by default).
+  Future<String> duplicateEvent(TempoEvent ev, {Duration offset = const Duration(hours: 1)}) {
+    final start = ev.startAt.toLocal().add(offset);
+    final end = ev.endAt.toLocal().add(offset);
+    return addEvent(
+      title: '${ev.title} (Copy)',
+      startLocal: start,
+      endLocal: end,
+      category: ev.category,
+      colorHex: ev.colorHex,
+      reminderMins: ev.reminderMins,
+      reminderMode: ev.reminderMode,
+      isAllDay: ev.isAllDay,
+      location: ev.location,
+      notes: ev.notes,
+      recurrence: 'none',
+    );
+  }
+
+  /// Finds the next free 15-minute aligned slot on [day] (default starting from next 15m from now or 9:00 AM).
+  DateTime findNextFreeSlot(DateTime day, {int durationMins = 30, int bufferMins = 5}) {
+    final now = DateTime.now();
+    final targetDay = DateTime(day.year, day.month, day.day);
+    final isToday = CalendarGridHelper.isSameDay(targetDay, now);
+    DateTime cursor;
+    if (isToday) {
+      cursor = CalendarGridHelper.nextQuarterHour(now);
+    } else {
+      cursor = DateTime(targetDay.year, targetDay.month, targetDay.day, 9, 0);
+    }
+    final dayEnd = DateTime(targetDay.year, targetDay.month, targetDay.day, 23, 45);
+    final occs = CalendarGridHelper.occurrencesForDay(events, targetDay)
+        .where((o) => !o.event.isAllDay)
+        .toList();
+    final dur = Duration(minutes: durationMins.clamp(15, 480));
+    final buf = Duration(minutes: bufferMins.clamp(0, 60));
+
+    for (final occ in occs) {
+      final busyStart = occ.startLocal.subtract(buf);
+      final busyEnd = occ.endLocal.add(buf);
+      if (cursor.add(dur).isAfter(busyStart) && cursor.isBefore(busyEnd)) {
+        final snappedMin = CalendarGridHelper.snapMinutes(
+          busyEnd.hour * 60.0 + busyEnd.minute,
+          step: 15,
+          maxVal: 23 * 60 + 45,
+        );
+        cursor = DateTime(targetDay.year, targetDay.month, targetDay.day, snappedMin ~/ 60, snappedMin % 60);
+      }
+    }
+    if (cursor.isAfter(dayEnd)) {
+      return DateTime(targetDay.year, targetDay.month, targetDay.day, 9, 0);
+    }
+    return cursor;
+  }
+
+  Future<String?> splitEvent(TempoEvent ev, {int breakMins = 10}) async {
+    final totalMins = ev.endAt.difference(ev.startAt).inMinutes;
+    final safeBreak = breakMins.clamp(0, 60);
+    if (totalMins < 45 || totalMins - safeBreak < 30) return null;
+    final workMins = totalMins - safeBreak;
+    final firstHalf = workMins ~/ 2;
+    final secondHalf = workMins - firstHalf;
+    final firstEnd = ev.startAt.add(Duration(minutes: firstHalf));
+    final secondStart = firstEnd.add(Duration(minutes: safeBreak));
+    final secondEnd = secondStart.add(Duration(minutes: secondHalf));
+
+    final baseTitle = ev.title.replaceAll(RegExp(r'\s*\(Part \d+\)\$'), '');
+    await updateEvent(ev.copyWith(
+      title: '$baseTitle (Part 1)',
+      endAt: firstEnd,
+    ));
+    return addEvent(
+      title: '$baseTitle (Part 2)',
+      startLocal: secondStart.toLocal(),
+      endLocal: secondEnd.toLocal(),
+      category: ev.category,
+      colorHex: ev.colorHex,
+      location: ev.location,
+      notes: ev.notes,
+      recurrence: 'none',
+    );
   }
 
   Future<void> restoreEvent(TempoEvent ev) async {
@@ -1167,7 +1266,7 @@ class AuthSyncService extends ChangeNotifier {
     await _enqueueUpsert('tempo_events', restored.id, restored.toJson(userId: userId), isNew: true, updatedAt: now);
   }
 
-  Future<void> addTask(String title, {int mins = 30, String category = 'focus', String priority = 'P2', String recurrence = 'none'}) async {
+  Future<void> addTask(String title, {int mins = 30, String category = 'focus', String priority = 'P2', String recurrence = 'none', String notes = ''}) async {
     final safePrio = _validPriorities.contains(priority) ? priority : 'P2';
     final now = DateTime.now().toUtc();
     final t = TempoTask(
@@ -1177,6 +1276,7 @@ class AuthSyncService extends ChangeNotifier {
       category: _clampNonEmpty(category, 40, 'focus'),
       priority: safePrio,
       recurrence: _normRecurrence(recurrence),
+      notes: _clamp(notes, 4000),
       createdAt: now,
       updatedAt: now,
     );
@@ -1195,6 +1295,7 @@ class AuthSyncService extends ChangeNotifier {
       category: _clampNonEmpty(updated.category, 40, 'focus'),
       priority: safePrio,
       recurrence: _normRecurrence(updated.recurrence),
+      notes: _clamp(updated.notes, 4000),
       updatedAt: now,
     );
     tasks = tasks.map((x) => x.id == clean.id ? clean : x).toList();

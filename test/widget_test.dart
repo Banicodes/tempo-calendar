@@ -26,7 +26,7 @@ void main() {
     // 1. Add event via "+ New" button in top bar
     await tester.tap(find.text('New'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, 'Live Test Standup');
+    await tester.enterText(find.widgetWithText(TextField, 'Title'), 'Live Test Standup');
     await tester.tap(find.text('Add'));
     await tester.pumpAndSettle();
     expect(service.events.any((e) => e.title == 'Live Test Standup'), isTrue);
@@ -176,7 +176,7 @@ void main() {
 
     await tester.tap(find.text('New'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, '\u200B\uFEFF\u3164');
+    await tester.enterText(find.widgetWithText(TextField, 'Title'), '\u200B\uFEFF\u3164');
     await tester.tap(find.text('Add'));
     await tester.pumpAndSettle();
 
@@ -221,5 +221,201 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Deep Research'), findsOneWidget);
     expect(TempoColorStore.instance.colorForCategory('deep_research'), const Color(0xFFFF3366));
+  });
+
+  testWidgets('v4.2.0: Mobile 3-Day default, Desktop Right Inspector, Quick Search, Next Up pill, and Quick-Create modes', (tester) async {
+    // 1. Mobile defaults to 3-Day view with 1D | 3D | 7D pills
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final mobileSvc = AuthSyncService();
+    await mobileSvc.initLocal(supabaseReady: false);
+    await tester.pumpWidget(TempoApp(service: mobileSvc));
+    await tester.pumpAndSettle();
+
+    expect(find.text('1D'), findsOneWidget);
+    expect(find.text('3D'), findsOneWidget);
+    expect(find.text('7D'), findsOneWidget);
+
+    // 2. Desktop (1280x800): Next Up pill + Right Inspector + Quick Search + Quick-Create Task/Focus modes
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    final now = DateTime.now();
+    final activeStart = DateTime(now.year, now.month, now.day, now.hour, 0);
+    final activeEnd = activeStart.add(const Duration(hours: 2));
+    await service.addEvent(
+      title: 'Architecture Review',
+      startLocal: activeStart,
+      endLocal: activeEnd,
+      category: 'work',
+    );
+    await service.addTask('Ship v4.2.0 release', mins: 45, priority: 'P1');
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Desktop has 3-Day tab and Next Up live pill
+    expect(find.text('3-Day'), findsOneWidget);
+    expect(find.textContaining('Architecture Review ·'), findsOneWidget);
+
+    // Open Quick Search via top-bar search button, search for event, tap to open Desktop Right Inspector
+    await tester.tap(find.byTooltip('Search (Ctrl+K)'));
+    await tester.pumpAndSettle();
+    expect(find.text('QUICK ACTIONS'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Search events, tasks, or commands...'), 'Architecture');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Architecture Review').last);
+    await tester.pumpAndSettle();
+
+    // Right-side Inspector panel is open on desktop
+    expect(find.text('Event Inspector'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ChoiceChip, '1.5h').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await tester.pumpAndSettle();
+    expect(service.events.first.endAt.difference(service.events.first.startAt).inMinutes, 90);
+
+    // Close Inspector
+    await tester.tap(find.byTooltip('Close inspector'));
+    await tester.pumpAndSettle();
+    expect(find.text('Event Inspector'), findsNothing);
+
+    // Quick-create modal: switch to Task mode and add a task with 1.5h duration chip
+    await tester.tap(find.text('New'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Task'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'Task title'), 'Record demo clip');
+    await tester.tap(find.widgetWithText(ChoiceChip, '1.5h').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add'));
+    await tester.pumpAndSettle();
+    expect(service.tasks.any((t) => t.title == 'Record demo clip' && t.durationMins == 90), isTrue);
+  });
+
+  testWidgets('v4.3.0: Natural-Language Quick Add, Split Block in Inspector, Daily Review Rollover & ICS Export', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Finish compiler lab', mins: 45, priority: 'P1');
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // 1. Natural-language Quick Add inside New Event dialog
+    await tester.tap(find.text('New'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Quick Add (natural language)'),
+      'Architecture Sprint today 2pm 90m #focus #8B5CF6',
+    );
+    await tester.tap(find.byTooltip('Parse Quick Add'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add'));
+    await tester.pumpAndSettle();
+
+    final created = service.events.firstWhere((e) => e.title == 'Architecture Sprint');
+    expect(created.colorHex, '#8B5CF6');
+    expect(created.endAt.difference(created.startAt).inMinutes, 90);
+
+    // 2. Tap event on desktop to open Inspector and click Split into 2 Sessions
+    await tester.tap(find.text('Architecture Sprint').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Event Inspector'), findsOneWidget);
+    expect(find.text('Split into 2 Sessions (10m break)'), findsOneWidget);
+    await tester.tap(find.text('Split into 2 Sessions (10m break)'));
+    await tester.pumpAndSettle();
+    expect(service.events.any((e) => e.title == 'Architecture Sprint (Part 1)'), isTrue);
+    expect(service.events.any((e) => e.title == 'Architecture Sprint (Part 2)'), isTrue);
+
+    // 3. Open Daily Review & Shutdown from top bar and roll unfinished task to tomorrow
+    await tester.tap(find.byTooltip('Daily Review & Shutdown'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Daily Review'), findsOneWidget);
+    expect(find.text('Finish compiler lab'), findsWidgets);
+    await tester.tap(find.text('Roll to Tomorrow'));
+    await tester.pumpAndSettle();
+    expect(service.events.any((e) => e.title == 'Finish compiler lab'), isTrue);
+  });
+
+  testWidgets('v4.3.0: Alarm reminder mode, All-Day banner, Mobile Draggable Task Tray & ClickUp task filter', (tester) async {
+    // 1. Mobile viewport: verify Draggable Task Tray appears above calendar when open tasks exist
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Drag Me Task', mins: 45, priority: 'P1');
+    final today = DateTime.now();
+    await service.addEvent(
+      title: 'Release Launch Day',
+      startLocal: DateTime(today.year, today.month, today.day, 9, 0),
+      endLocal: DateTime(today.year, today.month, today.day, 10, 0),
+      isAllDay: true,
+      reminderMins: 30,
+      reminderMode: 'alarm',
+    );
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Drag task:'), findsOneWidget);
+    expect(find.textContaining('Drag Me Task'), findsOneWidget);
+    expect(find.text('ALL DAY'), findsOneWidget);
+    expect(find.text('Release Launch Day'), findsOneWidget);
+
+    // 2. Open New Event dialog and verify 30m default reminder + Alarm toggle + 15m..2h chips
+    await tester.tap(find.text('New'));
+    await tester.pumpAndSettle();
+    expect(find.text('30 min before'), findsOneWidget);
+    expect(find.text('Notification'), findsOneWidget);
+    expect(find.text('Alarm'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Title'), 'Wakeup Alarm Event');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    final dialogScrollable = find.descendant(of: find.byType(AlertDialog), matching: find.byType(Scrollable)).first;
+    final st = tester.state<ScrollableState>(dialogScrollable);
+    st.position.jumpTo(st.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Alarm'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add'));
+    await tester.pumpAndSettle();
+
+    final alarmEv = service.events.firstWhere((e) => e.title == 'Wakeup Alarm Event');
+    expect(alarmEv.reminderMins, 30);
+    expect(alarmEv.reminderMode, 'alarm');
+
+    // 3. Open Settings and verify Copy AI Assistant Guide tile is available
+    await tester.tap(find.byIcon(Icons.cloud_off_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy AI Assistant Guide'), findsOneWidget);
+    expect(find.text('Copy Read-All CLI Command'), findsOneWidget);
+    await tester.drag(find.text('Copy Read-All CLI Command'), const Offset(0, -340));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy Schedule & Tasks for AI'), findsOneWidget);
+    expect(find.text('Analyze Schedule & Free Slots'), findsOneWidget);
+
+    // 4. Open Schedule Analyzer from Settings and verify KPIs & Quick-Schedule task list
+    await tester.tap(find.text('Analyze Schedule & Free Slots'));
+    await tester.pumpAndSettle();
+    expect(find.text('Schedule Analyzer (7 Days)'), findsOneWidget);
+    expect(find.text('Copy for AI'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // 5. Toggle Free Slots overlay on calendar grid and verify Free pill renders
+    await tester.tap(find.byTooltip('Show Free Slots'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Free ·'), findsWidgets);
   });
 }

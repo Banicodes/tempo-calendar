@@ -1,4 +1,5 @@
 final _isoDatePrefixRe = RegExp(r'^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])');
+final _strictColorHexRe = RegExp(r'^#[0-9A-Fa-f]{6}$');
 
 bool _hasValidCalendarDatePrefix(String s) {
   final m = _isoDatePrefixRe.firstMatch(s);
@@ -9,6 +10,14 @@ bool _hasValidCalendarDatePrefix(String s) {
   if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
   final check = DateTime.utc(y, mo, d);
   return check.year == y && check.month == mo && check.day == d;
+}
+
+String? normalizeColorHex(dynamic raw) {
+  if (raw == null) return null;
+  final s = raw.toString().trim();
+  if (s.isEmpty) return null;
+  if (!_strictColorHexRe.hasMatch(s)) return null;
+  return s.toUpperCase();
 }
 
 DateTime _parseRequiredUtc(dynamic raw, String field) {
@@ -51,15 +60,15 @@ DateTime? _tryParseStrictLocalDate(dynamic raw) {
     final s = raw.trim();
     if (s.length >= 10) {
       final parts = s.substring(0, 10).split('-');
-    if (parts.length == 3) {
-      final y = int.tryParse(parts[0]);
-      final m = int.tryParse(parts[1]);
-      final d = int.tryParse(parts[2]);
-      if (y != null && m != null && d != null && y >= 1970 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        final dt = DateTime(y, m, d);
-        if (dt.year == y && dt.month == m && dt.day == d) return dt;
+      if (parts.length == 3) {
+        final y = int.tryParse(parts[0]);
+        final m = int.tryParse(parts[1]);
+        final d = int.tryParse(parts[2]);
+        if (y != null && m != null && d != null && y >= 1970 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          final dt = DateTime(y, m, d);
+          if (dt.year == y && dt.month == m && dt.day == d) return dt;
+        }
       }
-    }
     }
   }
   return null;
@@ -87,7 +96,8 @@ String? _parseNullableYmd(dynamic raw) {
 }
 
 const _validPriorities = {'P1', 'P2', 'P3', 'P4'};
-const _validRecurrences = {'none', 'daily', 'weekly'};
+const _validRecurrences = {'none', 'daily', 'weekdays', 'weekly', 'monthly'};
+const _validReminderModes = {'notification', 'alarm'};
 
 class TempoEvent {
   final String id;
@@ -96,6 +106,13 @@ class TempoEvent {
   final DateTime endAt;
   final String tz;
   final String category;
+  final String? colorHex;
+  /// Minutes before start to fire reminder/alarm (default 30 like Google Calendar; null = off).
+  final int? reminderMins;
+  /// 'notification' or 'alarm' (high-priority full-screen alarm alert).
+  final String reminderMode;
+  final bool isAllDay;
+  final bool completed;
   final String location;
   final String notes;
   final String recurrence;
@@ -109,6 +126,11 @@ class TempoEvent {
     required this.endAt,
     required this.tz,
     this.category = 'focus',
+    this.colorHex,
+    this.reminderMins = 30,
+    this.reminderMode = 'notification',
+    this.isAllDay = false,
+    this.completed = false,
     this.location = '',
     this.notes = '',
     this.recurrence = 'none',
@@ -126,17 +148,64 @@ class TempoEvent {
     final dur = endAt.difference(startAt);
     final safeDur = dur.isNegative ? Duration.zero : dur;
     final rec = recurrence.trim().toLowerCase();
-    if (rec != 'daily' && rec != 'weekly') {
+    if (rec != 'daily' && rec != 'weekdays' && rec != 'weekly' && rec != 'monthly') {
       final s = startAt.toLocal();
       final e = s.add(safeDur);
       if (e.isBefore(rangeStart) || !s.isBefore(rangeEnd)) return const [];
       return [this];
     }
 
-    final stepDays = rec == 'weekly' ? 7 : 1;
     final baseLocal = startAt.toLocal();
     final out = <TempoEvent>[];
 
+    if (rec == 'monthly') {
+      int monthOffset = 0;
+      if (baseLocal.add(safeDur).isBefore(rangeStart)) {
+        monthOffset = ((rangeStart.year - baseLocal.year) * 12 + (rangeStart.month - baseLocal.month)) - 1;
+        if (monthOffset < 0) monthOffset = 0;
+      }
+      int iterations = 0;
+      while (out.length < maxCount && iterations < 500) {
+        iterations++;
+        final targetMonthStart = DateTime(baseLocal.year, baseLocal.month + monthOffset, 1);
+        final lastDayOfMonth = DateTime(targetMonthStart.year, targetMonthStart.month + 1, 0).day;
+        final clampedDay = baseLocal.day.clamp(1, lastDayOfMonth);
+        final occStartLocal = DateTime(
+          targetMonthStart.year,
+          targetMonthStart.month,
+          clampedDay,
+          baseLocal.hour,
+          baseLocal.minute,
+          baseLocal.second,
+        );
+        if (!occStartLocal.isBefore(rangeEnd)) break;
+        final occEndLocal = occStartLocal.add(safeDur);
+        if (!occEndLocal.isBefore(rangeStart)) {
+          out.add(TempoEvent(
+            id: id,
+            title: title,
+            startAt: occStartLocal.toUtc(),
+            endAt: occEndLocal.toUtc(),
+            tz: tz,
+            category: category,
+            colorHex: colorHex,
+            reminderMins: reminderMins,
+            reminderMode: reminderMode,
+            isAllDay: isAllDay,
+            completed: completed,
+            location: location,
+            notes: notes,
+            recurrence: recurrence,
+            deleted: deleted,
+            updatedAt: updatedAt,
+          ));
+        }
+        monthOffset++;
+      }
+      return out;
+    }
+
+    final stepDays = rec == 'weekly' ? 7 : 1;
     int step = 0;
     if (baseLocal.add(safeDur).isBefore(rangeStart)) {
       final diffDays = DateTime.utc(rangeStart.year, rangeStart.month, rangeStart.day)
@@ -157,21 +226,29 @@ class TempoEvent {
         baseLocal.second,
       );
       if (!occStartLocal.isBefore(rangeEnd)) break;
-      final occEndLocal = occStartLocal.add(safeDur);
-      if (!occEndLocal.isBefore(rangeStart)) {
-        out.add(TempoEvent(
-          id: id,
-          title: title,
-          startAt: occStartLocal.toUtc(),
-          endAt: occEndLocal.toUtc(),
-          tz: tz,
-          category: category,
-          location: location,
-          notes: notes,
-          recurrence: recurrence,
-          deleted: deleted,
-          updatedAt: updatedAt,
-        ));
+      final isWeekend = occStartLocal.weekday == DateTime.saturday || occStartLocal.weekday == DateTime.sunday;
+      if (rec != 'weekdays' || !isWeekend) {
+        final occEndLocal = occStartLocal.add(safeDur);
+        if (!occEndLocal.isBefore(rangeStart)) {
+          out.add(TempoEvent(
+            id: id,
+            title: title,
+            startAt: occStartLocal.toUtc(),
+            endAt: occEndLocal.toUtc(),
+            tz: tz,
+            category: category,
+            colorHex: colorHex,
+            reminderMins: reminderMins,
+            reminderMode: reminderMode,
+            isAllDay: isAllDay,
+            completed: completed,
+            location: location,
+            notes: notes,
+            recurrence: recurrence,
+            deleted: deleted,
+            updatedAt: updatedAt,
+          ));
+        }
       }
       step++;
       if (++iterations > 4000) break;
@@ -185,6 +262,13 @@ class TempoEvent {
     DateTime? endAt,
     String? tz,
     String? category,
+    String? colorHex,
+    bool clearColorHex = false,
+    int? reminderMins,
+    bool clearReminder = false,
+    String? reminderMode,
+    bool? isAllDay,
+    bool? completed,
     String? location,
     String? notes,
     String? recurrence,
@@ -198,6 +282,11 @@ class TempoEvent {
         endAt: endAt ?? this.endAt,
         tz: tz ?? this.tz,
         category: category ?? this.category,
+        colorHex: clearColorHex ? null : (colorHex != null ? normalizeColorHex(colorHex) : this.colorHex),
+        reminderMins: clearReminder ? null : (reminderMins != null ? reminderMins.clamp(0, 10080) : this.reminderMins),
+        reminderMode: reminderMode != null && _validReminderModes.contains(reminderMode) ? reminderMode : this.reminderMode,
+        isAllDay: isAllDay ?? this.isAllDay,
+        completed: completed ?? this.completed,
         location: location ?? this.location,
         notes: notes ?? this.notes,
         recurrence: recurrence ?? this.recurrence,
@@ -216,6 +305,15 @@ class TempoEvent {
       endAt: end.isBefore(start) ? start : end,
       tz: (j['tz'] ?? 'UTC').toString(),
       category: (j['category'] ?? 'focus').toString(),
+      colorHex: normalizeColorHex(j['color_hex']),
+      reminderMins: j.containsKey('reminder_mins')
+          ? (j['reminder_mins'] == null ? null : ((j['reminder_mins'] as num?)?.toInt() ?? 30).clamp(0, 10080))
+          : 30,
+      reminderMode: _validReminderModes.contains((j['reminder_mode'] ?? 'notification').toString())
+          ? (j['reminder_mode'] ?? 'notification').toString()
+          : 'notification',
+      isAllDay: j['is_all_day'] == true,
+      completed: j['completed'] == true,
       location: (j['location'] ?? '').toString(),
       notes: (j['notes'] ?? '').toString(),
       recurrence: _validRecurrences.contains(rawRec) ? rawRec : 'none',
@@ -232,6 +330,11 @@ class TempoEvent {
         'end_at': endAt.toUtc().toIso8601String(),
         'tz': tz,
         'category': category,
+        if (colorHex != null) 'color_hex': colorHex,
+        'reminder_mins': reminderMins,
+        'reminder_mode': _validReminderModes.contains(reminderMode) ? reminderMode : 'notification',
+        'is_all_day': isAllDay,
+        'completed': completed,
         'location': location,
         'notes': notes,
         'recurrence': _validRecurrences.contains(recurrence) ? recurrence : 'none',
@@ -249,6 +352,7 @@ class TempoTask {
   final String recurrence;
   final int streak;
   final String? lastCompletedDate;
+  final String notes;
   final bool mit;
   final bool done;
   final bool deleted;
@@ -264,6 +368,7 @@ class TempoTask {
     this.recurrence = 'none',
     this.streak = 0,
     this.lastCompletedDate,
+    this.notes = '',
     this.mit = false,
     this.done = false,
     this.deleted = false,
@@ -281,6 +386,7 @@ class TempoTask {
     int? streak,
     String? lastCompletedDate,
     bool clearLastCompletedDate = false,
+    String? notes,
     bool? mit,
     bool? deleted,
     DateTime? createdAt,
@@ -295,6 +401,7 @@ class TempoTask {
         recurrence: recurrence ?? this.recurrence,
         streak: streak ?? this.streak,
         lastCompletedDate: clearLastCompletedDate ? null : (lastCompletedDate ?? this.lastCompletedDate),
+        notes: notes ?? this.notes,
         mit: mit ?? this.mit,
         done: done ?? this.done,
         deleted: deleted ?? this.deleted,
@@ -316,6 +423,7 @@ class TempoTask {
       recurrence: _validRecurrences.contains(rawRec) ? rawRec : 'none',
       streak: ((j['streak'] as num?)?.toInt() ?? 0).clamp(0, 100000),
       lastCompletedDate: _parseNullableYmd(j['last_completed_date']),
+      notes: (j['notes'] ?? '').toString(),
       mit: j['mit'] == true,
       done: j['done'] == true,
       deleted: j['deleted'] == true,
@@ -334,6 +442,7 @@ class TempoTask {
         'recurrence': _validRecurrences.contains(recurrence) ? recurrence : 'none',
         'streak': streak.clamp(0, 100000),
         'last_completed_date': lastCompletedDate,
+        'notes': notes,
         'mit': mit,
         'done': done,
         'deleted': deleted,
