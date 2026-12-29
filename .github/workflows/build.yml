@@ -1,0 +1,74 @@
+name: Build & Publish Tempo (Android APK + Linux Bundle)
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+      - name: Generate Android platform files if missing
+        run: |
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org app.tempo --project-name tempo_calendar .
+          fi
+      - name: Configure Android OAuth deep-link & notification permissions
+        run: python3 scripts/patch_android_manifest.py
+      - run: flutter pub get
+      - run: |
+          flutter build apk --release \
+            --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
+            --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}
+      - run: cp build/app/outputs/flutter-apk/app-release.apk tempo-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempo-android-apk
+          path: tempo-android.apk
+
+  build_linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libnotify-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+      - name: Generate Linux platform files if missing
+        run: |
+          if [ ! -d linux ]; then
+            flutter create --platforms=linux --org app.tempo --project-name tempo_calendar .
+          fi
+      - run: flutter pub get
+      - run: |
+          flutter build linux --release \
+            --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
+            --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}
+      - run: tar -czf tempo-linux-x86_64.tar.gz -C build/linux/x64/release/bundle .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempo-linux-bundle
+          path: tempo-linux-x86_64.tar.gz
+
+  publish_release:
+    needs: [build_android, build_linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/tempo-android-apk/tempo-android.apk
+            dist/tempo-linux-bundle/tempo-linux-x86_64.tar.gz
+          generate_release_notes: true
