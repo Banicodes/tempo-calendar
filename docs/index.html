@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en" class="dark scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tempo Calendar — Native Calendar, Focus Studio &amp; Programmable Reports</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class', theme: { extend: { colors: { brand: '#4F46E5' } } } };
+  </script>
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased selection:bg-indigo-500/30">
+  <header class="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur">
+    <div class="max-w-5xl mx-auto px-5 h-16 flex items-center justify-between gap-4">
+      <a href="#" class="flex items-center gap-2.5 font-bold text-lg tracking-tight shrink-0">
+        <span class="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white text-sm font-black">T</span>
+        Tempo Calendar
+      </a>
+      <nav class="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm text-slate-300">
+        <a href="#features" class="hidden sm:inline hover:text-white transition">Features</a>
+        <a href="#install" class="hover:text-white transition">Install</a>
+        <a href="#security" class="hidden sm:inline hover:text-white transition">Security</a>
+        <a href="#privacy" class="hover:text-white transition">Privacy</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="max-w-5xl mx-auto px-5 pt-20 pb-16 text-center">
+      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 mb-6">
+        v4.0.2 · Native Flutter for Android &amp; Linux · Realtime Sync
+      </div>
+      <h1 class="text-4xl sm:text-6xl font-extrabold tracking-tight leading-tight">
+        Your calendar, tasks &amp; focus.<br />
+        <span class="text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-cyan-300">Synced in real time.</span>
+      </h1>
+      <p class="mt-5 text-slate-400 max-w-2xl mx-auto text-base sm:text-lg">
+        Sign in once with Google or email. Enjoy instant WebSocket sync across Android and Linux,
+        auto-detected timezones, native OS notifications, and customizable productivity reports.
+      </p>
+      <div class="mt-9 flex flex-wrap items-center justify-center gap-3">
+        <a href="https://github.com/Banicodes/tempo-calendar/releases/latest/download/tempo-android.apk"
+           class="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-lg shadow-indigo-600/25 transition">
+          Download Android APK
+        </a>
+        <a href="#install"
+           class="px-6 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold border border-slate-700 transition">
+          Install on Arch / Linux
+        </a>
+      </div>
+      <p class="mt-4 text-xs text-slate-500">Free &amp; open source · Local-first offline mode included</p>
+    </section>
+
+    <section id="features" class="scroll-mt-20 max-w-5xl mx-auto px-5 py-12 grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Instant Realtime Sync</h3>
+        <p class="text-sm text-slate-400">Powered by Postgres Realtime WebSockets with local offline outbox queueing and automatic reconnect.</p>
+      </div>
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Sign In Once</h3>
+        <p class="text-sm text-slate-400">OAuth 2.0 PKCE with refresh tokens stored in Android Keystore and Linux libsecret.</p>
+      </div>
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Native OS Notifications</h3>
+        <p class="text-sm text-slate-400">Android scheduled event reminders (AlarmManager, persisted across reboots) and instant Linux D-Bus focus alerts.</p>
+      </div>
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Automatic Timezone Conversion</h3>
+        <p class="text-sm text-slate-400">Events are stored in UTC with IANA timezone metadata and displayed in your current device timezone.</p>
+      </div>
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Programmable Reports Studio</h3>
+        <p class="text-sm text-slate-400">Build custom bar charts over Events, Tasks, and Focus Logs grouped by category, weekday, priority, or status.</p>
+      </div>
+      <div class="p-6 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h3 class="font-bold text-white mb-2">Strict Row-Level Isolation</h3>
+        <p class="text-sm text-slate-400">Every database row is protected by Postgres RLS (<code>auth.uid() = user_id</code>). Public and anonymous access is revoked.</p>
+      </div>
+    </section>
+
+    <section id="install" class="scroll-mt-20 max-w-4xl mx-auto px-5 py-14">
+      <h2 class="text-2xl sm:text-3xl font-bold text-center mb-6">Install Tempo Calendar</h2>
+      <div class="flex flex-wrap justify-center gap-2 mb-6" role="tablist">
+        <button onclick="showTab('arch')" id="tab-arch" role="tab" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 text-white">Arch / CachyOS</button>
+        <button onclick="showTab('android')" id="tab-android" role="tab" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold bg-slate-800 text-slate-300">Android</button>
+        <button onclick="showTab('linux')" id="tab-linux" role="tab" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold bg-slate-800 text-slate-300">Any Linux</button>
+      </div>
+
+      <div id="panel-arch" role="tabpanel" class="tab-panel p-6 rounded-2xl bg-slate-900 border border-slate-800">
+        <p class="text-sm text-slate-400 mb-3">Build and install as a local pacman package from the repo's <code>PKGBUILD</code> (re-run on new releases to update):</p>
+        <pre class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-emerald-300 text-xs sm:text-sm overflow-x-auto"><code>mkdir -p /tmp/tempo-pkg &amp;&amp; cd /tmp/tempo-pkg &amp;&amp; curl -sLO https://raw.githubusercontent.com/Banicodes/tempo-calendar/main/aur/PKGBUILD &amp;&amp; makepkg -si</code></pre>
+        <p class="text-xs text-slate-500 mt-3">Direct AUR listing (<code>yay -S tempo-calendar-bin</code>) will be published once Arch reopens new AUR account registrations.</p>
+      </div>
+
+      <div id="panel-android" role="tabpanel" class="tab-panel hidden p-6 rounded-2xl bg-slate-900 border border-slate-800">
+        <ol class="list-decimal list-inside space-y-2 text-sm text-slate-300">
+          <li>Download <a href="https://github.com/Banicodes/tempo-calendar/releases/latest/download/tempo-android.apk" class="text-indigo-400 underline">tempo-android.apk</a> and tap to install (enable <em>Install unknown apps</em> once).</li>
+          <li>Optional auto-updates: install <strong>Obtainium</strong> and track <a href="https://github.com/Banicodes/tempo-calendar" class="text-indigo-400 underline">https://github.com/Banicodes/tempo-calendar</a>.</li>
+        </ol>
+      </div>
+
+      <div id="panel-linux" role="tabpanel" class="tab-panel hidden p-6 rounded-2xl bg-slate-900 border border-slate-800">
+        <p class="text-sm text-slate-400 mb-3">Extract the portable release bundle on any x86_64 Linux distro (requires <code>gtk3</code>, <code>libsecret</code>, <code>xdg-utils</code>):</p>
+        <pre class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-emerald-300 text-xs overflow-x-auto"><code>curl -LO https://github.com/Banicodes/tempo-calendar/releases/latest/download/tempo-linux-x86_64.tar.gz
+tar -xzf tempo-linux-x86_64.tar.gz -C ~/.local/opt/
+~/.local/opt/tempo-calendar/tempo_calendar</code></pre>
+      </div>
+    </section>
+
+    <section id="security" class="scroll-mt-20 max-w-4xl mx-auto px-5 py-10">
+      <div class="p-7 rounded-2xl bg-slate-900/70 border border-slate-800">
+        <h2 class="text-xl font-bold mb-3">Security Architecture</h2>
+        <ul class="space-y-2 text-sm text-slate-300 list-disc list-inside">
+          <li><strong>Zero anonymous access:</strong> All tables revoke <code>PUBLIC</code> and <code>anon</code> privileges; only authenticated sessions with valid JWTs can query their own rows.</li>
+          <li><strong>Postgres Row-Level Security (RLS):</strong> Enforced at the database engine on every <code>SELECT</code>, <code>INSERT</code>, and <code>UPDATE</code>.</li>
+          <li><strong>OS Secure Token Storage:</strong> OAuth PKCE refresh tokens are stored via Android Keystore / EncryptedSharedPreferences and Linux <code>libsecret</code>.</li>
+          <li><strong>Revocable AI Assistant Tokens:</strong> Optional personal AI tokens are stored exclusively as 64-char SHA-256 hashes and can be permanently revoked in-app.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="privacy" class="scroll-mt-20 max-w-4xl mx-auto px-5 py-10 pb-20">
+      <div class="p-7 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-3 text-sm text-slate-300">
+        <h2 class="text-xl font-bold text-white">Privacy Policy</h2>
+        <p class="text-xs text-slate-400">Effective Date: December 29, 2026</p>
+        <p><strong>Data Collected:</strong> When you sign in with Google OAuth or email/password, Tempo Calendar receives your account identifier and email address from Google/Supabase Authentication solely to authenticate your account and isolate your cloud data. Your calendar events, tasks, focus logs, custom report configs, and optional hashed AI API tokens are stored in Supabase (Postgres) under your user ID.</p>
+        <p><strong>Local Caching:</strong> For offline-first speed, a copy of your events, tasks, focus logs, and custom reports is cached locally on your device in app storage (cleared on sign-out). Auth session tokens are stored separately in OS secure storage (Android Keystore / Linux libsecret).</p>
+        <p><strong>Optional AI Assistant Endpoint:</strong> If you manually generate a personal AI token in Settings and share it with an external AI assistant, that assistant can read and update your calendar/tasks through our Supabase Edge Function scoped strictly to your user ID until you revoke your tokens.</p>
+        <p><strong>Third Parties &amp; Ads:</strong> Tempo Calendar does not sell your data, run ad trackers, or share data with third parties beyond our authentication and database infrastructure (Google OAuth and Supabase).</p>
+        <p><strong>Data Deletion &amp; Contact:</strong> Signing out clears your local cache and session. To request permanent deletion of your account and all associated cloud rows (which cascade-delete across all tables), open an issue or contact the maintainer via <a href="https://github.com/Banicodes/tempo-calendar" class="text-indigo-400 underline">github.com/Banicodes/tempo-calendar</a>.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="border-t border-slate-800 py-8 text-center text-xs text-slate-500">
+    Tempo Calendar · Built with Flutter &amp; Supabase · <a href="#privacy" class="underline hover:text-slate-300">Privacy Policy</a>
+  </footer>
+
+  <script>
+    function showTab(name) {
+      document.querySelectorAll('.tab-panel').forEach(el => el.classList.add('hidden'));
+      document.getElementById('panel-' + name).classList.remove('hidden');
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.classList.remove('bg-indigo-600', 'text-white');
+        btn.classList.add('bg-slate-800', 'text-slate-300');
+      });
+      const active = document.getElementById('tab-' + name);
+      active.classList.remove('bg-slate-800', 'text-slate-300');
+      active.classList.add('bg-indigo-600', 'text-white');
+    }
+  </script>
+</body>
+</html>

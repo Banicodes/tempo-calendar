@@ -1,0 +1,35 @@
+# Maintainer: Banicodes <https://github.com/Banicodes/tempo-calendar>
+pkgname=tempo-calendar-bin
+pkgver=4.0.2
+pkgrel=1
+pkgdesc="Secure Flutter calendar, recurring tasks, Pomodoro focus studio, and programmable reports"
+arch=('x86_64')
+url="https://github.com/Banicodes/tempo-calendar"
+license=('MIT')
+depends=('gtk3' 'libsecret' 'xdg-utils' 'libglvnd' 'fontconfig')
+optdepends=(
+  'gnome-keyring: Secret Service backend for encrypted session storage'
+  'kwallet: KDE Wallet Secret Service backend for encrypted session storage'
+)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Banicodes/tempo-calendar/releases/download/v$pkgver/tempo-linux-x86_64.tar.gz")
+sha256sums=('SKIP') # Run `updpkgsums` after publishing the GitHub Release before uploading to AUR
+
+package() {
+  install -d "$pkgdir/opt/tempo-calendar" "$pkgdir/usr/bin"
+  cp -a --no-preserve=ownership "$srcdir/tempo-calendar/." "$pkgdir/opt/tempo-calendar/"
+  chmod 755 "$pkgdir/opt/tempo-calendar/tempo_calendar"
+  ln -s /opt/tempo-calendar/tempo_calendar "$pkgdir/usr/bin/tempo-calendar"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/tempo_calendar.desktop" << 'DESKTOP_EOF'
+[Desktop Entry]
+Version=1.0
+Name=Tempo Calendar
+Comment=Realtime-synced calendar, tasks, Pomodoro focus studio, and reports
+Exec=/usr/bin/tempo-calendar
+Icon=office-calendar
+Terminal=false
+Type=Application
+Categories=Office;Calendar;Utility;
+StartupWMClass=tempo_calendar
+DESKTOP_EOF
+}
