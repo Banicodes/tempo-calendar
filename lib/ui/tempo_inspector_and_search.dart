@@ -388,6 +388,31 @@ class _TempoEventInspectorPanelState extends State<TempoEventInspectorPanel> {
                                 _dirty = true;
                               }),
                             ),
+                          ActionChip(
+                            avatar: const Icon(Icons.edit_outlined, size: 12),
+                            label: Text(
+                              const [15, 30, 45, 60, 90, 120].contains(durMins) ? 'Custom' : '${durMins}m',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () async {
+                              final custom = await showCustomNumberDialog(
+                                context,
+                                title: 'Custom Event Duration',
+                                fieldLabel: 'Minutes',
+                                initialValue: durMins.clamp(1, 1440),
+                                minValue: 1,
+                                maxValue: 1440,
+                                hintText: 'e.g. 20, 50, 80',
+                              );
+                              if (custom != null && mounted) {
+                                setState(() {
+                                  _end = _start.add(Duration(minutes: custom));
+                                  _dirty = true;
+                                });
+                              }
+                            },
+                          ),
                         ],
                       ),
                       const SizedBox(height: 6),
@@ -445,7 +470,7 @@ class _TempoEventInspectorPanelState extends State<TempoEventInspectorPanel> {
                       ),
                       const SizedBox(height: 8),
                       DropdownButtonFormField<int?>(
-                        value: NotificationService.reminderPresets.contains(_reminderMins) ? _reminderMins : 30,
+                        value: _reminderMins,
                         isExpanded: true,
                         decoration: InputDecoration(
                           labelText: 'Remind me',
@@ -458,11 +483,40 @@ class _TempoEventInspectorPanelState extends State<TempoEventInspectorPanel> {
                               value: mins,
                               child: Text(NotificationService.formatReminderLabel(mins), style: const TextStyle(fontSize: 12)),
                             ),
+                          if (_reminderMins != null && !NotificationService.reminderPresets.contains(_reminderMins))
+                            DropdownMenuItem<int?>(
+                              value: _reminderMins,
+                              child: Text(NotificationService.formatReminderLabel(_reminderMins), style: const TextStyle(fontSize: 12)),
+                            ),
+                          const DropdownMenuItem<int?>(
+                            value: -1,
+                            child: Text('Custom time...', style: TextStyle(fontSize: 12)),
+                          ),
                         ],
-                        onChanged: (v) => setState(() {
-                          _reminderMins = v;
-                          _dirty = true;
-                        }),
+                        onChanged: (v) async {
+                          if (v == -1) {
+                            final custom = await showCustomNumberDialog(
+                              context,
+                              title: 'Custom Reminder Time',
+                              fieldLabel: 'Minutes before event',
+                              initialValue: (_reminderMins ?? 30).clamp(1, 10080),
+                              minValue: 1,
+                              maxValue: 10080,
+                              hintText: 'e.g. 20, 45, 90, 120',
+                            );
+                            if (custom != null && mounted) {
+                              setState(() {
+                                _reminderMins = custom;
+                                _dirty = true;
+                              });
+                            }
+                          } else {
+                            setState(() {
+                              _reminderMins = v;
+                              _dirty = true;
+                            });
+                          }
+                        },
                       ),
                       if (_reminderMins != null) ...[
                         const SizedBox(height: 8),
@@ -497,14 +551,39 @@ class _TempoEventInspectorPanelState extends State<TempoEventInspectorPanel> {
                 ),
                 if (widget.onSplitEvent != null && durMins >= 45) ...[
                   const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: () => widget.onSplitEvent!(widget.event, 10),
-                    icon: const Icon(Icons.call_split, size: 15),
-                    label: const Text('Split into 2 Sessions (10m break)', style: TextStyle(fontSize: 11.5)),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      side: BorderSide(color: border),
-                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => widget.onSplitEvent!(widget.event, 10),
+                          icon: const Icon(Icons.call_split, size: 15),
+                          label: const Text('Split (10m break)', style: TextStyle(fontSize: 11.5)),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            side: BorderSide(color: border),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton(
+                        tooltip: 'Split with custom break minutes',
+                        icon: const Icon(Icons.tune, size: 16),
+                        onPressed: () async {
+                          final custom = await showCustomNumberDialog(
+                            context,
+                            title: 'Split Break Duration',
+                            fieldLabel: 'Break minutes',
+                            initialValue: 10,
+                            minValue: 0,
+                            maxValue: (durMins - 20).clamp(1, 120),
+                            hintText: 'e.g. 5, 15, 20',
+                          );
+                          if (custom != null && mounted) {
+                            await widget.onSplitEvent!(widget.event, custom);
+                          }
+                        },
+                      ),
+                    ],
                   ),
                 ],
                 const SizedBox(height: 12),

@@ -697,3 +697,96 @@ ThemeData buildTempoDarkTheme() {
     ),
   );
 }
+
+
+/// Reusable dialog letting the user type any custom duration, reminder lead time, or day range.
+Future<int?> showCustomNumberDialog(
+  BuildContext context, {
+  required String title,
+  required String fieldLabel,
+  required int initialValue,
+  int minValue = 1,
+  int maxValue = 10080,
+  String? hintText,
+}) {
+  return showDialog<int>(
+    context: context,
+    builder: (_) => _CustomNumberDialog(
+      title: title,
+      fieldLabel: fieldLabel,
+      initialValue: initialValue,
+      minValue: minValue,
+      maxValue: maxValue,
+      hintText: hintText,
+    ),
+  );
+}
+
+class _CustomNumberDialog extends StatefulWidget {
+  final String title;
+  final String fieldLabel;
+  final int initialValue;
+  final int minValue;
+  final int maxValue;
+  final String? hintText;
+
+  const _CustomNumberDialog({
+    required this.title,
+    required this.fieldLabel,
+    required this.initialValue,
+    required this.minValue,
+    required this.maxValue,
+    this.hintText,
+  });
+
+  @override
+  State<_CustomNumberDialog> createState() => _CustomNumberDialogState();
+}
+
+class _CustomNumberDialogState extends State<_CustomNumberDialog> {
+  late final TextEditingController _ctrl;
+  String? _err;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: '${widget.initialValue}');
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final parsed = int.tryParse(_ctrl.text.trim());
+    if (parsed == null || parsed < widget.minValue || parsed > widget.maxValue) {
+      setState(() => _err = 'Enter a number from ${widget.minValue} to ${widget.maxValue}');
+      return;
+    }
+    Navigator.pop(context, parsed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          labelText: widget.fieldLabel,
+          hintText: widget.hintText ?? '${widget.minValue}–${widget.maxValue}',
+          errorText: _err,
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(onPressed: _submit, child: const Text('Apply')),
+      ],
+    );
+  }
+}

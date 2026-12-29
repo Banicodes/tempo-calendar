@@ -67,8 +67,10 @@ jobs:
           else
             echo "::warning::ANDROID_KEYSTORE_* secrets not set; using debug signing for manual workflow_dispatch test build only."
           fi
-      - name: Configure Android OAuth deep-link, boot receivers & desugaring
-        run: python3 scripts/patch_android_manifest.py
+      - name: Configure Android OAuth deep-link, boot receivers, launcher icon & desugaring
+        run: |
+          python3 -m pip install --quiet pillow || sudo apt-get install -y python3-pil
+          python3 scripts/patch_android_manifest.py
       - run: flutter pub get
       - name: Build Android APK
         env:
@@ -102,6 +104,8 @@ jobs:
           if [ ! -d linux ]; then
             flutter create --platforms=linux --org app.tempo --project-name tempo_calendar .
           fi
+      - name: Configure Linux GTK window & dock icon
+        run: python3 scripts/patch_linux_icon.py
       - run: flutter pub get
       - name: Run unit tests
         run: flutter test

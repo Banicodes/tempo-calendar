@@ -330,8 +330,8 @@ void main() {
     await tester.tap(find.text('Architecture Sprint').first);
     await tester.pumpAndSettle();
     expect(find.text('Event Inspector'), findsOneWidget);
-    expect(find.text('Split into 2 Sessions (10m break)'), findsOneWidget);
-    await tester.tap(find.text('Split into 2 Sessions (10m break)'));
+    expect(find.text('Split (10m break)'), findsOneWidget);
+    await tester.tap(find.text('Split (10m break)'));
     await tester.pumpAndSettle();
     expect(service.events.any((e) => e.title == 'Architecture Sprint (Part 1)'), isTrue);
     expect(service.events.any((e) => e.title == 'Architecture Sprint (Part 2)'), isTrue);
@@ -454,5 +454,55 @@ void main() {
     // 15-min block must end strictly above the 08:00 block (2px visual gap, zero overlap)
     expect(walkRect.bottom, lessThanOrEqualTo(classRect.top));
     expect(classRect.top - walkRect.bottom, greaterThanOrEqualTo(1.5));
+  });
+
+  testWidgets('v4.3.3: Custom reminder time and custom event duration work in New Event dialog', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('New'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.widgetWithText(TextField, 'Title'), 'Custom Timing Check');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+
+    // Pick custom event duration (50 min)
+    await tester.tap(find.widgetWithText(ActionChip, 'Custom').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Custom Duration'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Minutes'), '50');
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ActionChip, '50m'), findsOneWidget);
+
+    // Scroll to Reminder dropdown and pick Custom time... (42 min before)
+    final dialogScrollable = find.descendant(of: find.byType(AlertDialog), matching: find.byType(Scrollable)).first;
+    final st = tester.state<ScrollableState>(dialogScrollable);
+    st.position.jumpTo(st.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('30 min before'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Custom time...').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Custom Reminder Time'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Minutes before event'), '42');
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add'));
+    await tester.pumpAndSettle();
+
+    final created = service.events.firstWhere((e) => e.title == 'Custom Timing Check');
+    expect(created.endAt.difference(created.startAt).inMinutes, 50);
+    expect(created.reminderMins, 42);
   });
 }

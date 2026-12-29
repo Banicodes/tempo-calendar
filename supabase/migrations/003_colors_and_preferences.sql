@@ -144,3 +144,21 @@ begin
     grant execute on function public.protect_api_token_immutability() to service_role;
   end if;
 end $$;
+
+-- Ensure Supabase Realtime broadcasts UPDATE/DELETE with user_id filter on all tables
+do $$
+declare
+  tbl text;
+begin
+  foreach tbl in array array['tempo_events','tempo_tasks','tempo_focus_logs','tempo_reports','tempo_categories'] loop
+    execute format('alter table public.%I replica identity full;', tbl);
+    if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+      if not exists (
+        select 1 from pg_publication_tables
+        where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = tbl
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I;', tbl);
+      end if;
+    end if;
+  end loop;
+end $$;

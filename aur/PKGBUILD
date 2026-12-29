@@ -1,7 +1,7 @@
 # Maintainer: Banicodes <https://github.com/Banicodes/tempo-calendar>
 pkgname=tempo-calendar-bin
-pkgver=4.3.2
-_tag=4.3.2
+pkgver=4.3.3
+_tag=4.3.3
 pkgrel=1
 pkgdesc="Secure Flutter calendar, recurring tasks, Pomodoro focus studio, and programmable reports"
 arch=('x86_64')
@@ -23,6 +23,8 @@ package() {
 
   if [ -f "$srcdir/tempo-calendar/tempo_icon.png" ]; then
     install -Dm644 "$srcdir/tempo-calendar/tempo_icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/app.tempo.tempo_calendar.png"
+    install -Dm644 "$srcdir/tempo-calendar/tempo_icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/tempo-calendar.png"
+    install -Dm644 "$srcdir/tempo-calendar/tempo_icon.png" "$pkgdir/usr/share/pixmaps/app.tempo.tempo_calendar.png"
   fi
 
   if [ -f "$srcdir/tempo-calendar/LICENSE" ]; then

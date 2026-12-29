@@ -59,6 +59,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   final Set<String> _hiddenCategories = {};
   String? _inspectedEventId;
   Timer? _clockTimer;
+  int _clockTicks = 0;
   DateTime? _dragHoverDay;
   int? _dragHoverMinutes;
   String? _resizingEventId;
@@ -108,7 +109,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     unawaited(TempoColorStore.instance.load());
     unawaited(_restorePomodoroState());
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      _clockTicks++;
+      setState(() {});
+      // Silent 60s fallback sync so cloud edits arrive even if a WebSocket silently drops
+      if (_clockTicks % 2 == 0 && widget.service.isSignedIn && !widget.service.syncing) {
+        unawaited(widget.service.refreshNow());
+      }
     });
   }
 
@@ -130,8 +137,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (_running && _pomoEndTime != null) {
         _syncPomoClock();
       }
-      unawaited(widget.service.resetRecurringTasksIfNeeded());
-      unawaited(NotificationService.instance.syncEventReminders(widget.service.events));
+      if (widget.service.isSignedIn && !widget.service.syncing) {
+        unawaited(widget.service.refreshNow());
+      } else {
+        unawaited(widget.service.resetRecurringTasksIfNeeded());
+        unawaited(NotificationService.instance.syncEventReminders(widget.service.events));
+      }
     }
   }
 
@@ -2911,6 +2922,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                             selected: _pomoTotalSecs == mins * 60,
                             onSelected: (_) => _setFocusPreset(mins),
                           ),
+                        ActionChip(
+                          avatar: const Icon(Icons.edit_outlined, size: 14),
+                          label: Text(
+                            const [15, 25, 45, 60].contains(_pomoTotalSecs ~/ 60)
+                                ? 'Custom'
+                                : '${_pomoTotalSecs ~/ 60}m',
+                          ),
+                          onPressed: () async {
+                            final custom = await showCustomNumberDialog(
+                              context,
+                              title: 'Custom Focus Duration',
+                              fieldLabel: 'Minutes',
+                              initialValue: (_pomoTotalSecs ~/ 60).clamp(1, 240),
+                              minValue: 1,
+                              maxValue: 240,
+                              hintText: 'e.g. 20, 35, 90',
+                            );
+                            if (custom != null && mounted) _setFocusPreset(custom);
+                          },
+                        ),
                       ],
                     ),
                     const SizedBox(height: 22),
@@ -4526,6 +4557,29 @@ class _EventDialogState extends State<_EventDialog> {
                       widget.onDurationPicked?.call(mins);
                     },
                   ),
+                ActionChip(
+                  avatar: const Icon(Icons.edit_outlined, size: 13),
+                  label: Text(
+                    const [15, 30, 45, 60, 90, 120].contains(durMins) ? 'Custom' : '${durMins}m',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () async {
+                    final custom = await showCustomNumberDialog(
+                      context,
+                      title: 'Custom Duration',
+                      fieldLabel: 'Minutes',
+                      initialValue: durMins.clamp(1, 1440),
+                      minValue: 1,
+                      maxValue: 1440,
+                      hintText: 'e.g. 20, 50, 80',
+                    );
+                    if (custom != null && mounted) {
+                      setState(() => _end = _start.add(Duration(minutes: custom)));
+                      widget.onDurationPicked?.call(custom);
+                    }
+                  },
+                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -4673,17 +4727,43 @@ class _EventDialogState extends State<_EventDialog> {
               ],
               const SizedBox(height: 6),
               DropdownButtonFormField<int?>(
-                value: NotificationService.reminderPresets.contains(_reminderMins) ? _reminderMins : 30,
+                value: _reminderMins,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Reminder (Google Calendar style)'),
+                decoration: const InputDecoration(labelText: 'Reminder / Alarm Time'),
                 items: [
                   for (final mins in NotificationService.reminderPresets)
                     DropdownMenuItem<int?>(
                       value: mins,
                       child: Text(NotificationService.formatReminderLabel(mins)),
                     ),
+                  if (_reminderMins != null && !NotificationService.reminderPresets.contains(_reminderMins))
+                    DropdownMenuItem<int?>(
+                      value: _reminderMins,
+                      child: Text(NotificationService.formatReminderLabel(_reminderMins)),
+                    ),
+                  const DropdownMenuItem<int?>(
+                    value: -1,
+                    child: Text('Custom time...'),
+                  ),
                 ],
-                onChanged: (v) => setState(() => _reminderMins = v),
+                onChanged: (v) async {
+                  if (v == -1) {
+                    final custom = await showCustomNumberDialog(
+                      context,
+                      title: 'Custom Reminder Time',
+                      fieldLabel: 'Minutes before event',
+                      initialValue: (_reminderMins ?? 30).clamp(1, 10080),
+                      minValue: 1,
+                      maxValue: 10080,
+                      hintText: 'e.g. 20, 45, 90, 120',
+                    );
+                    if (custom != null && mounted) {
+                      setState(() => _reminderMins = custom);
+                    }
+                  } else {
+                    setState(() => _reminderMins = v);
+                  }
+                },
               ),
               if (_reminderMins != null) ...[
                 const SizedBox(height: 8),
@@ -4863,8 +4943,26 @@ class _TaskDialogState extends State<_TaskDialog> {
               value: _mins,
               isExpanded: true,
               decoration: const InputDecoration(labelText: 'Duration'),
-              items: [for (final m in durations) DropdownMenuItem(value: m, child: Text('$m min'))],
-              onChanged: (v) => setState(() => _mins = v ?? 30),
+              items: [
+                for (final m in durations) DropdownMenuItem(value: m, child: Text('$m min')),
+                const DropdownMenuItem(value: -1, child: Text('Custom time...')),
+              ],
+              onChanged: (v) async {
+                if (v == -1) {
+                  final custom = await showCustomNumberDialog(
+                    context,
+                    title: 'Custom Task Duration',
+                    fieldLabel: 'Minutes',
+                    initialValue: _mins.clamp(1, 1440),
+                    minValue: 1,
+                    maxValue: 1440,
+                    hintText: 'e.g. 20, 50, 75',
+                  );
+                  if (custom != null && mounted) setState(() => _mins = custom);
+                } else if (v != null) {
+                  setState(() => _mins = v);
+                }
+              },
             ),
             const SizedBox(height: 8),
             DropdownButtonFormField<String>(
@@ -5005,13 +5103,31 @@ class _ReportDialogState extends State<_ReportDialog> {
               value: _rangeDays,
               isExpanded: true,
               decoration: const InputDecoration(labelText: 'Time Range'),
-              items: const [
-                DropdownMenuItem(value: 7, child: Text('Last 7 days')),
-                DropdownMenuItem(value: 30, child: Text('Last 30 days')),
-                DropdownMenuItem(value: 90, child: Text('Last 90 days')),
-                DropdownMenuItem(value: 0, child: Text('All time')),
+              items: [
+                const DropdownMenuItem(value: 7, child: Text('Last 7 days')),
+                const DropdownMenuItem(value: 30, child: Text('Last 30 days')),
+                const DropdownMenuItem(value: 90, child: Text('Last 90 days')),
+                const DropdownMenuItem(value: 0, child: Text('All time')),
+                if (!const [0, 7, 30, 90].contains(_rangeDays))
+                  DropdownMenuItem(value: _rangeDays, child: Text('Last $_rangeDays days')),
+                const DropdownMenuItem(value: -1, child: Text('Custom days...')),
               ],
-              onChanged: (v) => setState(() => _rangeDays = v ?? 7),
+              onChanged: (v) async {
+                if (v == -1) {
+                  final custom = await showCustomNumberDialog(
+                    context,
+                    title: 'Custom Report Range',
+                    fieldLabel: 'Number of days',
+                    initialValue: (_rangeDays <= 0 ? 14 : _rangeDays).clamp(1, 3650),
+                    minValue: 1,
+                    maxValue: 3650,
+                    hintText: 'e.g. 14, 60, 180',
+                  );
+                  if (custom != null && mounted) setState(() => _rangeDays = custom);
+                } else if (v != null) {
+                  setState(() => _rangeDays = v);
+                }
+              },
             ),
           ],
         ),
