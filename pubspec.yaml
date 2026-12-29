@@ -1,7 +1,7 @@
 name: tempo_calendar
 description: Secure, local-first, realtime-synced calendar, recurring tasks, Pomodoro focus studio, and programmable reports for Android and Linux.
 publish_to: 'none'
-version: 4.3.3+16
+version: 7.2.0+24
 
 environment:
   sdk: '>=3.5.0 <4.0.0'

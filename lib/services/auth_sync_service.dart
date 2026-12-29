@@ -93,6 +93,18 @@ class AuthSyncService extends ChangeNotifier {
 
   List<ReportConfig> get allReports => [
         ReportConfig(
+          id: 'builtin_upcoming_7d',
+          title: 'Upcoming 7 Days (Scheduled)',
+          source: 'events',
+          groupBy: 'title',
+          metric: 'hours',
+          rangeDays: 7,
+          rangeMode: 'upcoming',
+          chartType: 'summary',
+          isBuiltIn: true,
+          updatedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        ),
+        ReportConfig(
           id: 'builtin_hours_cat',
           title: 'Hours by Category (7d)',
           source: 'events',
@@ -1464,38 +1476,122 @@ class AuthSyncService extends ChangeNotifier {
     await _enqueueUpsert('tempo_tasks', restored.id, restored.toJson(userId: userId), isNew: true, updatedAt: now);
   }
 
-  Future<void> logFocus(String title, int minutes, {String category = 'focus', String mode = 'pomodoro', int pomodoros = 1}) async {
+  Future<FocusLog> logFocus(
+    String title,
+    int minutes, {
+    String category = 'focus',
+    String mode = 'pomodoro',
+    int pomodoros = 1,
+    DateTime? loggedDate,
+  }) async {
     final nowLocal = DateTime.now();
     final nowUtc = nowLocal.toUtc();
+    final d = loggedDate ?? nowLocal;
     final log = FocusLog(
       id: _uuid.v4(),
       title: _clampNonEmpty(title, 300, 'Deep Focus'),
-      loggedDate: DateTime(nowLocal.year, nowLocal.month, nowLocal.day),
+      loggedDate: DateTime(d.year, d.month, d.day),
       minutes: minutes.clamp(1, 1440),
       category: _clampNonEmpty(category, 40, 'focus'),
       mode: _clampNonEmpty(mode, 40, 'pomodoro'),
       pomodoros: pomodoros.clamp(0, 1000),
       updatedAt: nowUtc,
     );
-    focusLogs = [log, ...focusLogs];
+    focusLogs = [log, ...focusLogs]
+      ..sort((a, b) {
+        final dc = b.loggedDate.compareTo(a.loggedDate);
+        return dc != 0 ? dc : b.updatedAt.compareTo(a.updatedAt);
+      });
     notifyListeners();
     await _enqueueUpsert('tempo_focus_logs', log.id, log.toJson(userId: userId), isNew: true, updatedAt: nowUtc);
+    return log;
+  }
+
+  Future<void> updateFocusLog(FocusLog updated) async {
+    final nowUtc = DateTime.now().toUtc();
+    final clean = updated.copyWith(
+      title: _clampNonEmpty(updated.title, 300, 'Deep Focus'),
+      loggedDate: DateTime(updated.loggedDate.year, updated.loggedDate.month, updated.loggedDate.day),
+      minutes: updated.minutes.clamp(1, 1440),
+      category: _clampNonEmpty(updated.category, 40, 'focus'),
+      mode: _clampNonEmpty(updated.mode, 40, 'pomodoro'),
+      pomodoros: updated.pomodoros.clamp(0, 1000),
+      deleted: false,
+      updatedAt: nowUtc,
+    );
+    focusLogs = focusLogs.map((x) => x.id == clean.id ? clean : x).toList()
+      ..sort((a, b) {
+        final dc = b.loggedDate.compareTo(a.loggedDate);
+        return dc != 0 ? dc : b.updatedAt.compareTo(a.updatedAt);
+      });
+    notifyListeners();
+    await _enqueueUpsert('tempo_focus_logs', clean.id, clean.toJson(userId: userId), isNew: false, updatedAt: nowUtc);
+  }
+
+  Future<void> deleteFocusLog(FocusLog log) async {
+    focusLogs = focusLogs.where((x) => x.id != log.id).toList();
+    notifyListeners();
+    await _enqueueDelete('tempo_focus_logs', log.id);
+  }
+
+  Future<void> restoreFocusLog(FocusLog log) async {
+    final nowUtc = DateTime.now().toUtc();
+    final restored = log.copyWith(
+      title: _clampNonEmpty(log.title, 300, 'Deep Focus'),
+      minutes: log.minutes.clamp(1, 1440),
+      category: _clampNonEmpty(log.category, 40, 'focus'),
+      mode: _clampNonEmpty(log.mode, 40, 'pomodoro'),
+      pomodoros: log.pomodoros.clamp(0, 1000),
+      deleted: false,
+      updatedAt: nowUtc,
+    );
+    focusLogs = [restored, ...focusLogs.where((x) => x.id != restored.id)]
+      ..sort((a, b) {
+        final dc = b.loggedDate.compareTo(a.loggedDate);
+        return dc != 0 ? dc : b.updatedAt.compareTo(a.updatedAt);
+      });
+    notifyListeners();
+    await _enqueueUpsert('tempo_focus_logs', restored.id, restored.toJson(userId: userId), isNew: true, updatedAt: nowUtc);
+  }
+
+  int loggedFocusMinsForTitle(String title) {
+    final needle = title.trim().toLowerCase();
+    if (needle.isEmpty) return 0;
+    var sum = 0;
+    for (final f in focusLogs) {
+      if (f.title.trim().toLowerCase() == needle) sum += f.minutes;
+    }
+    return sum;
   }
 
   Future<void> addReport(ReportConfig cfg) async {
     final now = DateTime.now().toUtc();
-    final rep = ReportConfig(
+    final rep = cfg.copyWith(
       id: _uuid.v4(),
       title: _clampNonEmpty(cfg.title, 200, 'Custom Report'),
-      source: cfg.source,
-      groupBy: cfg.groupBy,
-      metric: cfg.metric,
       rangeDays: cfg.rangeDays.clamp(0, 3650),
+      deleted: false,
+      isBuiltIn: false,
       updatedAt: now,
     );
     customReports = [rep, ...customReports];
     notifyListeners();
     await _enqueueUpsert('tempo_reports', rep.id, rep.toJson(userId: userId), isNew: true, updatedAt: now);
+  }
+
+  Future<void> updateReport(ReportConfig cfg) async {
+    if (cfg.isBuiltIn) return;
+    final now = DateTime.now().toUtc();
+    final rep = cfg.copyWith(
+      title: _clampNonEmpty(cfg.title, 200, 'Custom Report'),
+      rangeDays: cfg.rangeDays.clamp(0, 3650),
+      deleted: false,
+      isBuiltIn: false,
+      updatedAt: now,
+    );
+    customReports = customReports.map((x) => x.id == rep.id ? rep : x).toList();
+    notifyListeners();
+    await _enqueueUpsert('tempo_reports', rep.id, rep.toJson(userId: userId), isNew: false, updatedAt: now);
   }
 
   Future<void> deleteReport(ReportConfig cfg) async {

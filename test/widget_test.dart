@@ -84,13 +84,16 @@ void main() {
     await service.logFocus('Live Focus Block', 30);
     await tester.pumpAndSettle();
 
-    // 4. Reports tab: verify built-in BarChart renders & add custom report
+    // 4. Reports tab: verify built-in report renders & add custom report
     await tester.tap(find.text('Reports').last);
     await tester.pumpAndSettle();
-    expect(find.text('Hours by Category (7d)'), findsOneWidget);
-    await tester.tap(find.text('New'));
+    expect(find.textContaining('Weekly Focus Goal:'), findsOneWidget);
+    await tester.tap(find.text('New Report'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, 'Custom Live Chart');
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)).first,
+      'Custom Live Chart',
+    );
     await tester.tap(find.text('Create'));
     await tester.pumpAndSettle();
     expect(service.customReports.any((r) => r.title == 'Custom Live Chart'), isTrue);
@@ -331,6 +334,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Event Inspector'), findsOneWidget);
     expect(find.text('Split (10m break)'), findsOneWidget);
+    await tester.ensureVisible(find.text('Split (10m break)'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Split (10m break)'));
     await tester.pumpAndSettle();
     expect(service.events.any((e) => e.title == 'Architecture Sprint (Part 1)'), isTrue);
@@ -504,5 +509,356 @@ void main() {
     final created = service.events.firstWhere((e) => e.title == 'Custom Timing Check');
     expect(created.endAt.difference(created.startAt).inMinutes, 50);
     expect(created.reminderMins, 42);
+  });
+
+  testWidgets('v4.4.0: Focus Studio Manual Focus Slot logging & Programmable Reports dialog', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Switch to Focus tab and log a manual focus slot
+    await tester.tap(find.text('Focus').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Log Manual Slot'), findsOneWidget);
+    await tester.tap(find.text('Log Manual Slot'));
+    await tester.pumpAndSettle();
+    expect(find.text('Log Manual Focus Slot'), findsOneWidget);
+
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)).first,
+      'COL2016 Manual Study',
+    );
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('45m')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Log Focus')));
+    await tester.pumpAndSettle();
+
+    expect(service.focusLogs.any((l) => l.title == 'COL2016 Manual Study' && l.minutes == 45), isTrue);
+
+    // Switch to Reports tab and create a programmable custom report
+    await tester.tap(find.text('Reports').first);
+    await tester.pumpAndSettle();
+    expect(find.text('New Report'), findsOneWidget);
+    await tester.tap(find.text('New Report'));
+    await tester.pumpAndSettle();
+    expect(find.text('New Programmable Report'), findsOneWidget);
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)).first,
+      'COL2016 Custom Tracker',
+    );
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
+
+    expect(service.customReports.length, greaterThanOrEqualTo(1));
+  });
+
+  testWidgets('v4.5.0: Deep Analytics Heatmap, Planned vs Actual, and Habits & Export tabs render cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.logFocus('COL2016 Deep Study', 60, category: 'study', mode: 'manual', pomodoros: 2);
+    await service.addTask('Daily Algo Practice', mins: 45, category: 'study', priority: 'P1', recurrence: 'daily');
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Reports').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Weekly Focus Goal:'), findsOneWidget);
+
+    await tester.tap(find.text('Deep Analytics'));
+    await tester.pumpAndSettle();
+    expect(find.text('12-Week Focus Consistency Heatmap'), findsOneWidget);
+    expect(find.text('Planned vs. Actual Execution'), findsOneWidget);
+    expect(find.text('Peak Productivity Rhythm (30d)'), findsOneWidget);
+
+    await tester.tap(find.text('Habits & Export'));
+    await tester.pumpAndSettle();
+    expect(find.text('Habit & Recurring Task Scorecard'), findsOneWidget);
+    expect(find.text('Daily Algo Practice'), findsWidgets);
+    expect(find.text('Copy Executive Summary (MD)'), findsOneWidget);
+  });
+
+  testWidgets('v5.0.0: Focus Forest Garden & Skins Shop, Command Palette, Matrix, and Templates render cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Review OS Virtual Memory', mins: 45, category: 'study', priority: 'P1');
+    await service.logFocus('Deep Work Sprint', 50, category: 'focus', mode: 'pomodoro', pomodoros: 2);
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Open Focus Forest dialog from Productivity OS strip
+    await tester.tap(find.textContaining('Forest ·').first);
+    await tester.pumpAndSettle();
+    expect(find.text('My Focus Forest'), findsOneWidget);
+    // v7.2.0: Day / Week / Month / Year / All Time + < > stepper + Grown/Withered filters
+    final forestDialog = find.byType(AlertDialog);
+    expect(find.descendant(of: forestDialog, matching: find.text('Day')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.text('Week')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.text('Month')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.text('Year')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.text('All Time')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.textContaining('🌲 Grown')), findsOneWidget);
+    expect(find.descendant(of: forestDialog, matching: find.textContaining('🥀 Withered')), findsOneWidget);
+    await tester.tap(find.descendant(of: forestDialog, matching: find.text('Day')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Previous period'));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: forestDialog, matching: find.text('Today')), findsOneWidget);
+    await tester.tap(find.descendant(of: forestDialog, matching: find.text('Today')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: forestDialog, matching: find.textContaining('🥀 Withered')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No withered trees'), findsOneWidget);
+    await tester.tap(find.textContaining('Tree Skins'));
+    await tester.pumpAndSettle();
+    expect(find.text('Meadow Oak'), findsOneWidget);
+    await tester.tap(find.text('🌸 Flowers'));
+    await tester.pumpAndSettle();
+    expect(find.text('Cherry Blossom'), findsOneWidget);
+    expect(find.text('Wisteria'), findsOneWidget);
+    await tester.tap(find.descendant(of: find.byType(Dialog), matching: find.text('All')).last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'Cake');
+    await tester.pumpAndSettle();
+    expect(find.text('Strawberry Choco Cake'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Eisenhower Matrix tab
+    await tester.tap(find.text('Matrix').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Eisenhower Matrix'), findsOneWidget);
+    expect(find.text('Q1 · Do Now'), findsOneWidget);
+    expect(find.text('Q2 · Schedule'), findsOneWidget);
+    expect(find.text('Review OS Virtual Memory'), findsWidgets);
+
+    // Open Day Templates dialog
+    await tester.ensureVisible(find.text('Templates').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Templates').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Day Routine Templates'), findsOneWidget);
+    expect(find.text('Deep Work Morning'), findsOneWidget);
+    expect(find.text('Exam Prep Sprint'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Command Palette
+    await tester.ensureVisible(find.textContaining('Command (Ctrl+K)').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Command (Ctrl+K)').first);
+    await tester.pumpAndSettle();
+    expect(find.text('QUICK ACTIONS'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, 'forest');
+    await tester.pumpAndSettle();
+    expect(find.text('Open Focus Forest & Tree Skins'), findsOneWidget);
+  });
+
+  testWidgets('v5.1.0: Flow Timeline, Auto-Scheduler, Goals/XP, Habit Matrix, and Smart Triage render cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Daily Algorithm Drill', mins: 45, category: 'study', priority: 'P1', recurrence: 'daily');
+    final now = DateTime.now();
+    await service.addEvent(
+      title: 'Operating Systems Lecture',
+      startLocal: DateTime(now.year, now.month, now.day, 10, 0),
+      endLocal: DateTime(now.year, now.month, now.day, 11, 0),
+      category: 'study',
+    );
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Open Flow Timeline view
+    await tester.ensureVisible(find.text('Timeline').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Timeline').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Flow Timeline ·'), findsOneWidget);
+    expect(find.text('Operating Systems Lecture'), findsOneWidget);
+
+    // Open Auto-Scheduler dialog
+    await tester.tap(find.text('Auto-Plan Day'));
+    await tester.pumpAndSettle();
+    expect(find.text('Auto-Schedule My Day'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    // Open Goals & XP dialog
+    await tester.ensureVisible(find.textContaining('· Goals').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('· Goals').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Goals, OKRs & XP Level'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Habit Matrix dialog
+    await tester.ensureVisible(find.text('Habits').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Habits').first);
+    await tester.pumpAndSettle();
+    expect(find.text('7-Day Habit Check-in Matrix'), findsOneWidget);
+    expect(find.text('Daily Algorithm Drill'), findsWidgets);
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Done')));
+    await tester.pumpAndSettle();
+
+    // Open Smart Triage dialog
+    await tester.ensureVisible(find.text('Triage').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Triage').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Smart Triage'), findsOneWidget);
+  });
+
+  testWidgets('v6.0.0 Tempo Universe Hub, SFM, Study Grid, Journal & Forest Biomes render cleanly', (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Review Quant Notes', mins: 25, category: 'study', priority: 'P1');
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Open Tempo Universe Hub
+    await tester.ensureVisible(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Tempo Universe · v7.0 Ultra Suite'), findsOneWidget);
+
+    // Launch Super Focus Mode from Universe Hub
+    await tester.tap(find.text('Super Focus Mode'));
+    await tester.pumpAndSettle();
+    expect(find.text('Review Quant Notes'), findsWidgets);
+    await tester.tap(find.text('Exit Focus'));
+    await tester.pumpAndSettle();
+
+    // Open YPT Study Grid directly from strip
+    await tester.ensureVisible(find.text('Study Grid').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Study Grid').first);
+    await tester.pumpAndSettle();
+    expect(find.text('YPT 10-Min Study Grid & Stopwatches'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Interstitial Journal directly from strip
+    await tester.ensureVisible(find.text('Journal').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Journal').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Interstitial Journal (Ctrl+J)'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Focus Forest -> Biomes tab
+    await tester.ensureVisible(find.textContaining('Forest ·').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Forest ·').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Biomes ('));
+    await tester.pumpAndSettle();
+    expect(find.text('Kyoto Bamboo Mist'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('v7.0.0 Ultra OS: MIT Board, Weekly Budgets, Exam Pacer, Batch Importer & Backup render cleanly', (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    await service.addTask('Finish Compiler Assignment', mins: 45, category: 'study', priority: 'P1');
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    // Open MIT Sprint Board from strip
+    await tester.ensureVisible(find.text('MIT Board').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('MIT Board').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Daily MIT Sprint Board'), findsOneWidget);
+    expect(find.text('Finish Compiler Assignment'), findsWidgets);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Weekly Budgets from strip
+    await tester.ensureVisible(find.text('Budgets').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Budgets').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Weekly Time Budgets & Pace'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Universe Hub -> Smart Batch Importer -> Load Example -> Import
+    await tester.ensureVisible(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Smart Batch Importer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Smart Batch Importer'));
+    await tester.pumpAndSettle();
+    expect(find.text('Smart Batch Importer'), findsOneWidget);
+    await tester.tap(find.text('Load Example'));
+    await tester.pumpAndSettle();
+    expect(find.text('Import 5 Items'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    // Open Universe Hub -> D-Day Exam Pacer
+    await tester.ensureVisible(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('D-Day Exam Pacer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('D-Day Exam Pacer'));
+    await tester.pumpAndSettle();
+    expect(find.text('D-Day Exam Pacer & Readiness'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    // Open Universe Hub -> Backup & Restore JSON
+    await tester.ensureVisible(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('✨ Universe').first);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Backup & Restore JSON'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Backup & Restore JSON'));
+    await tester.pumpAndSettle();
+    expect(find.text('Universe Backup & Restore (JSON)'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
   });
 }

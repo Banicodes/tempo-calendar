@@ -501,15 +501,59 @@ class FocusLog {
         'deleted': deleted,
         'updated_at': updatedAt.toUtc().toIso8601String(),
       };
+
+  FocusLog copyWith({
+    String? id,
+    String? title,
+    DateTime? loggedDate,
+    int? minutes,
+    String? category,
+    String? mode,
+    int? pomodoros,
+    bool? deleted,
+    DateTime? updatedAt,
+  }) =>
+      FocusLog(
+        id: id ?? this.id,
+        title: title ?? this.title,
+        loggedDate: loggedDate ?? this.loggedDate,
+        minutes: minutes ?? this.minutes,
+        category: category ?? this.category,
+        mode: mode ?? this.mode,
+        pomodoros: pomodoros ?? this.pomodoros,
+        deleted: deleted ?? this.deleted,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
 }
 
 class ReportConfig {
   final String id;
   final String title;
+  /// `events` | `tasks` | `focus_logs` | `combined`
   final String source;
+  /// `category` | `weekday` | `title` | `date` | `source` | `priority` | `status` | `mode`
   final String groupBy;
+  /// `hours` | `minutes` | `count`
   final String metric;
   final int rangeDays;
+  /// `past` | `upcoming` | `custom` | `all`
+  final String rangeMode;
+  /// `YYYY-MM-DD` inclusive start date when `rangeMode == 'custom'`
+  final String? startDate;
+  /// `YYYY-MM-DD` inclusive end date when `rangeMode == 'custom'`
+  final String? endDate;
+  /// `bar` | `pie` | `summary` | `list`
+  final String chartType;
+  /// Comma-separated keywords/course codes matched against title, notes, and location
+  final String titleQuery;
+  /// Optional category IDs filter (empty = all)
+  final List<String> categories;
+  /// Optional priority filter e.g. ['P1','P2'] (empty = all)
+  final List<String> priorities;
+  /// `all` | `open` | `done`
+  final String statusFilter;
+  /// Optional custom accent hex `#RRGGBB`
+  final String? colorHex;
   final bool deleted;
   final bool isBuiltIn;
   final DateTime updatedAt;
@@ -521,10 +565,74 @@ class ReportConfig {
     this.groupBy = 'category',
     this.metric = 'hours',
     this.rangeDays = 7,
+    this.rangeMode = 'past',
+    this.startDate,
+    this.endDate,
+    this.chartType = 'bar',
+    this.titleQuery = '',
+    this.categories = const [],
+    this.priorities = const [],
+    this.statusFilter = 'all',
+    this.colorHex,
     this.deleted = false,
     this.isBuiltIn = false,
     required this.updatedAt,
   });
+
+  String get effectiveRangeMode {
+    final m = rangeMode.trim().toLowerCase();
+    if (m == 'upcoming' || m == 'custom' || m == 'all') return m;
+    return rangeDays <= 0 ? 'all' : 'past';
+  }
+
+  ReportConfig copyWith({
+    String? id,
+    String? title,
+    String? source,
+    String? groupBy,
+    String? metric,
+    int? rangeDays,
+    String? rangeMode,
+    String? startDate,
+    bool clearStartDate = false,
+    String? endDate,
+    bool clearEndDate = false,
+    String? chartType,
+    String? titleQuery,
+    List<String>? categories,
+    List<String>? priorities,
+    String? statusFilter,
+    String? colorHex,
+    bool clearColorHex = false,
+    bool? deleted,
+    bool? isBuiltIn,
+    DateTime? updatedAt,
+  }) =>
+      ReportConfig(
+        id: id ?? this.id,
+        title: title ?? this.title,
+        source: source ?? this.source,
+        groupBy: groupBy ?? this.groupBy,
+        metric: metric ?? this.metric,
+        rangeDays: rangeDays ?? this.rangeDays,
+        rangeMode: rangeMode ?? this.rangeMode,
+        startDate: clearStartDate ? null : (startDate ?? this.startDate),
+        endDate: clearEndDate ? null : (endDate ?? this.endDate),
+        chartType: chartType ?? this.chartType,
+        titleQuery: titleQuery ?? this.titleQuery,
+        categories: categories ?? this.categories,
+        priorities: priorities ?? this.priorities,
+        statusFilter: statusFilter ?? this.statusFilter,
+        colorHex: clearColorHex ? null : (colorHex ?? this.colorHex),
+        deleted: deleted ?? this.deleted,
+        isBuiltIn: isBuiltIn ?? this.isBuiltIn,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
+
+  static List<String> _strList(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+  }
 
   factory ReportConfig.fromJson(Map<String, dynamic> j) {
     final rawCfg = j['config'];
@@ -532,13 +640,24 @@ class ReportConfig {
       throw const FormatException('Malformed report config payload');
     }
     final cfg = rawCfg is Map ? Map<String, dynamic>.from(rawCfg) : j;
+    final days = ((cfg['rangeDays'] as num?)?.toInt() ?? 7).clamp(0, 3650);
+    final rawMode = (cfg['rangeMode'] ?? (days == 0 ? 'all' : 'past')).toString();
     return ReportConfig(
       id: _requireId(j['id'], 'ReportConfig'),
       title: (j['title'] ?? 'Custom Report').toString(),
       source: (cfg['source'] ?? 'events').toString(),
       groupBy: (cfg['groupBy'] ?? 'category').toString(),
       metric: (cfg['metric'] ?? 'hours').toString(),
-      rangeDays: ((cfg['rangeDays'] as num?)?.toInt() ?? 7).clamp(0, 3650),
+      rangeDays: days,
+      rangeMode: rawMode,
+      startDate: (cfg['startDate'] as String?)?.trim().isEmpty == true ? null : cfg['startDate'] as String?,
+      endDate: (cfg['endDate'] as String?)?.trim().isEmpty == true ? null : cfg['endDate'] as String?,
+      chartType: (cfg['chartType'] ?? 'bar').toString(),
+      titleQuery: (cfg['titleQuery'] ?? '').toString(),
+      categories: _strList(cfg['categories']),
+      priorities: _strList(cfg['priorities']),
+      statusFilter: (cfg['statusFilter'] ?? 'all').toString(),
+      colorHex: normalizeColorHex(cfg['colorHex'] as String?),
       deleted: j['deleted'] == true,
       isBuiltIn: false,
       updatedAt: _tryParseOptionalUtc(j['updated_at']) ?? DateTime.now().toUtc(),
@@ -554,6 +673,15 @@ class ReportConfig {
           'groupBy': groupBy,
           'metric': metric,
           'rangeDays': rangeDays.clamp(0, 3650),
+          'rangeMode': effectiveRangeMode,
+          if (startDate != null && startDate!.isNotEmpty) 'startDate': startDate,
+          if (endDate != null && endDate!.isNotEmpty) 'endDate': endDate,
+          'chartType': chartType,
+          if (titleQuery.trim().isNotEmpty) 'titleQuery': titleQuery.trim(),
+          if (categories.isNotEmpty) 'categories': categories,
+          if (priorities.isNotEmpty) 'priorities': priorities,
+          if (statusFilter != 'all') 'statusFilter': statusFilter,
+          if (colorHex != null && colorHex!.isNotEmpty) 'colorHex': colorHex,
         },
         'deleted': deleted,
         'updated_at': updatedAt.toUtc().toIso8601String(),

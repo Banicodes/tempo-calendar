@@ -12,14 +12,29 @@ import '../main.dart' show tempoAiEndpointUrl;
 import '../models/models.dart';
 import '../services/auth_sync_service.dart';
 import '../services/notification_service.dart';
+import '../services/analytics_engine.dart';
 import '../services/report_engine.dart';
 import '../services/quick_add_parser.dart';
 import '../services/ics_codec.dart';
 import '../services/schedule_analyzer.dart';
 import 'tempo_inspector_and_search.dart';
+import '../services/forest_store.dart';
+import '../services/productivity_store.dart';
+import 'command_palette_and_rituals.dart';
+import 'eisenhower_matrix_view.dart';
+import '../services/goals_store.dart';
+import '../services/universe_store.dart';
+import 'adhd_and_focus_hub.dart';
+import 'study_and_pkm_hub.dart';
+import '../services/ultra_os_store.dart';
+import 'ultra_os_hub.dart';
+import 'world_audit_and_gamification_hub.dart';
+import 'deep_os_dialogs.dart';
+import 'focus_forest.dart';
+import 'structured_timeline_view.dart';
 import 'tempo_theme.dart';
 
-enum TempoView { day, threeDay, week, month, agenda, focus, reports }
+enum TempoView { day, threeDay, week, month, agenda, timeline, focus, reports, matrix }
 
 class HomeShell extends StatefulWidget {
   final AuthSyncService service;
@@ -45,6 +60,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   static const _pomoSecsKey = 'tempo_pomo_v4_secs_left';
   static const _pomoTitleKey = 'tempo_pomo_v4_title';
   static const _pomoTotalKey = 'tempo_pomo_v4_total_secs';
+  static const _pomoCategoryKey = 'tempo_pomo_v4_category';
+  static const _pomoModeKey = 'tempo_pomo_v4_mode';
+  static const _pomoLinkedTaskKey = 'tempo_pomo_v4_linked_task';
+  static const _pomoLinkedEventKey = 'tempo_pomo_v4_linked_event';
+  static const _dailyGoalKey = 'tempo_focus_daily_goal_mins';
+  static const _weeklyGoalKey = 'tempo_focus_weekly_goal_hrs';
   static const _hourHeight = 72.0;
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
@@ -87,11 +108,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _quickTaskDuration = 45;
   String _quickTaskPriority = 'P2';
 
-  // Pomodoro state
+  // Pomodoro & Focus Studio 2.0 state
   Timer? _pomoTimer;
   int _pomoTotalSecs = _defaultPomoSecs;
   int _secondsLeft = _defaultPomoSecs;
   DateTime? _pomoEndTime;
+  String _focusMode = 'pomodoro'; // 'pomodoro' | 'stopwatch' | 'short_break' | 'long_break'
+  int _stopwatchElapsedSecs = 0;
+  DateTime? _stopwatchStartedAt;
+  String _focusCategory = 'focus';
+  String? _linkedTaskId;
+  String? _linkedEventId;
+  bool _autoCompleteLinkedTask = false;
+  bool _alsoBlockCalendar = false;
+  int _pomoSessionCount = 0;
+  int _dailyFocusGoalMins = 120;
+  int _weeklyFocusGoalHours = 14;
+  int _reportsSubTab = 0; // 0 = Reports, 1 = Analytics & Heatmap, 2 = Habits & Export
+  int _pvaWindowDays = 7;
   bool _running = false;
   bool _generatingToken = false;
   bool _revokingTokens = false;
@@ -101,12 +135,496 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
+  void _onV5StoreChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _openAutoScheduler() {
+    unawaited(showAutoSchedulerDialog(context, service: widget.service, selectedDate: _selectedDate));
+  }
+
+  void _openGoalsAndXp() {
+    unawaited(showGoalsAndXpDialog(context, service: widget.service));
+  }
+
+  void _openHabitMatrix() {
+    unawaited(showHabitMatrixDialog(context, service: widget.service));
+  }
+
+  void _openSmartTriage() {
+    unawaited(showSmartTriageDialog(context, service: widget.service, onStartFocus: _startFocusForTask));
+  }
+
+  void _openWeeklyReview() {
+    unawaited(showWeeklyReviewWizard(context, service: widget.service));
+  }
+
+  void _openSoundscape() {
+    unawaited(showSoundscapeMixerDialog(context));
+  }
+
+  void _openForestGarden() {
+    unawaited(showForestGardenDialog(context, focusLogs: widget.service.focusLogs));
+  }
+
+  void _openMorningPlan() {
+    unawaited(showDailyPlanWizard(
+      context,
+      service: widget.service,
+      selectedDate: _selectedDate,
+      onOpenMatrix: () => setState(() => _view = TempoView.matrix),
+    ));
+  }
+
+  void _openEveningShutdown() {
+    unawaited(showDailyShutdownWizard(
+      context,
+      service: widget.service,
+      selectedDate: _selectedDate,
+    ));
+  }
+
+  void _openDayTemplates() {
+    unawaited(showDayTemplatesDialog(
+      context,
+      service: widget.service,
+      selectedDate: _selectedDate,
+    ));
+  }
+
+  void _openCountdowns() {
+    unawaited(showCountdownsDialog(context));
+  }
+
+  void _openDistractionCapture() {
+    final title = _focusTitle.text.trim().isEmpty ? 'Deep Work' : _focusTitle.text.trim();
+    unawaited(showDistractionCaptureDialog(
+      context,
+      service: widget.service,
+      sessionTitle: title,
+    ));
+  }
+
+  void _extendFocusFlow10m() {
+    setState(() {
+      _pomoTotalSecs += 10 * 60;
+      _secondsLeft += 10 * 60;
+      if (_running && _pomoEndTime != null) {
+        _pomoEndTime = _pomoEndTime!.add(const Duration(minutes: 10));
+      }
+    });
+    unawaited(_persistPomodoroState());
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('+10m added — staying in flow!')),
+    );
+  }
+
+  Future<void> _giveUpAndWitherTree() async {
+    final elapsed = _currentElapsedFocusSecs();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Give up this tree?', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+        content: Text(
+          'Stopping early will plant a withered ${ForestStore.instance.activeSpecies.name} in your Focus Forest as an honest record. You can also choose "Finish & Log" to keep a smaller healthy session.',
+          style: const TextStyle(fontSize: 12.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Keep Focusing')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: TempoColors.rose500),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Give Up & Wither'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final mins = math.max(1, (elapsed / 60).round());
+    final title = _focusTitle.text.trim().isEmpty ? 'Interrupted Session' : _focusTitle.text.trim();
+    await ForestStore.instance.plantTree(
+      title: title,
+      minutes: mins,
+      category: _focusCategory,
+      withered: true,
+    );
+    _resetTimer();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Withered ${ForestStore.instance.activeSpecies.name} recorded in your forest.')),
+    );
+  }
+
+  Future<void> _cascadePushTodayEvents15m() async {
+    final now = DateTime.now();
+    final dayStart = CalendarGridHelper.startOfDay(now);
+    final dayEnd = dayStart.add(const Duration(days: 1));
+    final toShift = widget.service.events.where((e) {
+      if (e.deleted || e.isAllDay || e.recurrence != 'none') return false;
+      final s = e.startAt.toLocal();
+      return !s.isBefore(now.subtract(const Duration(minutes: 5))) && s.isBefore(dayEnd);
+    }).toList();
+    if (toShift.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No remaining single-day events today to push.')),
+      );
+      return;
+    }
+    for (final ev in toShift) {
+      await widget.service.updateEvent(
+        ev.copyWith(
+          startAt: ev.startAt.add(const Duration(minutes: 15)),
+          endAt: ev.endAt.add(const Duration(minutes: 15)),
+        ),
+      );
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Pushed ${toShift.length} remaining event(s) forward by +15m.')),
+    );
+  }
+
+  void _openCommandPalette() {
+    final actions = <PaletteAction>[
+      PaletteAction(
+        id: 'auto_plan',
+        title: 'Auto-Schedule My Day',
+        subtitle: 'Intelligently slot P1–P4 tasks into free gaps with buffers',
+        icon: Icons.auto_fix_high_rounded,
+        color: TempoColors.indigo500,
+        onRun: _openAutoScheduler,
+      ),
+      PaletteAction(
+        id: 'timeline',
+        title: 'Switch to Flow Timeline View',
+        subtitle: 'Structured-style visual day timeline with clickable free gaps',
+        icon: Icons.timeline_rounded,
+        color: TempoColors.emerald500,
+        onRun: () => setState(() => _view = TempoView.timeline),
+      ),
+      PaletteAction(
+        id: 'goals_xp',
+        title: 'Open Goals, OKRs & XP Level',
+        subtitle: 'Auto-tracked weekly hours & RPG rank progression',
+        icon: Icons.emoji_events_outlined,
+        color: TempoColors.amber500,
+        onRun: _openGoalsAndXp,
+      ),
+      PaletteAction(
+        id: 'habits',
+        title: 'Open 7-Day Habit Check-in Matrix',
+        subtitle: 'One-tap streak grid for all recurring tasks',
+        icon: Icons.calendar_view_week_rounded,
+        color: TempoColors.emerald500,
+        onRun: _openHabitMatrix,
+      ),
+      PaletteAction(
+        id: 'triage',
+        title: 'Guilt-Free Smart Task Triage',
+        subtitle: 'Clear overdue/open tasks one card at a time',
+        icon: Icons.swipe_rounded,
+        color: TempoColors.rose500,
+        onRun: _openSmartTriage,
+      ),
+      PaletteAction(
+        id: 'weekly_review',
+        title: 'Weekly Review Wizard',
+        subtitle: '7-day stats & Markdown standup export',
+        icon: Icons.auto_awesome_outlined,
+        color: TempoColors.indigo500,
+        onRun: _openWeeklyReview,
+      ),
+      PaletteAction(
+        id: 'soundscape',
+        title: 'Focus Soundscape Profile',
+        subtitle: 'Save ambient preset & chime preferences',
+        icon: Icons.headphones_rounded,
+        color: TempoColors.emerald500,
+        onRun: _openSoundscape,
+      ),
+      PaletteAction(
+        id: 'forest',
+        title: 'Open Focus Forest & Tree Skins',
+        subtitle: '${ForestStore.instance.healthyTreesCount} trees · ${ForestStore.instance.coins} coins',
+        icon: Icons.park_rounded,
+        color: TempoColors.emerald500,
+        onRun: _openForestGarden,
+      ),
+      PaletteAction(
+        id: 'plan',
+        title: 'Morning Planning Ritual',
+        subtitle: "Check daily capacity & lock in today's #1 win",
+        icon: Icons.wb_sunny_outlined,
+        color: TempoColors.amber500,
+        onRun: _openMorningPlan,
+      ),
+      PaletteAction(
+        id: 'shutdown',
+        title: 'Evening Shutdown Ritual',
+        subtitle: 'Mood check, reflection & Markdown standup copy',
+        icon: Icons.nights_stay_outlined,
+        color: TempoColors.indigo500,
+        onRun: _openEveningShutdown,
+      ),
+      PaletteAction(
+        id: 'matrix',
+        title: 'Switch to Eisenhower Matrix',
+        subtitle: 'Drag-and-drop P1–P4 Urgent/Important board',
+        icon: Icons.grid_view_rounded,
+        color: TempoColors.rose500,
+        onRun: () => setState(() => _view = TempoView.matrix),
+      ),
+      PaletteAction(
+        id: 'templates',
+        title: 'Apply Day Routine Template',
+        subtitle: 'One-click Deep Work, Exam Prep, or custom schedule',
+        icon: Icons.view_day_outlined,
+        color: TempoColors.indigo500,
+        onRun: _openDayTemplates,
+      ),
+      PaletteAction(
+        id: 'countdowns',
+        title: 'Manage Deadlines & Countdowns',
+        subtitle: 'Pin upcoming exams or project milestones',
+        icon: Icons.flag_outlined,
+        color: TempoColors.rose500,
+        onRun: _openCountdowns,
+      ),
+      PaletteAction(
+        id: 'push15',
+        title: 'Cascade Push Today +15m',
+        subtitle: 'Nudge remaining events forward when running late',
+        icon: Icons.update_rounded,
+        color: TempoColors.amber500,
+        onRun: () => unawaited(_cascadePushTodayEvents15m()),
+      ),
+      PaletteAction(
+        id: 'focus',
+        title: 'Open Focus Studio',
+        subtitle: 'Pomodoro, Flowtime & live growing tree',
+        icon: Icons.timer_outlined,
+        color: TempoColors.emerald500,
+        onRun: () => setState(() => _view = TempoView.focus),
+      ),
+      PaletteAction(
+        id: 'reports',
+        title: 'Open Reports & Analytics',
+        subtitle: 'Heatmap, streaks, Planned vs Actual & CSV export',
+        icon: Icons.bar_chart_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => setState(() => _view = TempoView.reports),
+      ),
+      PaletteAction(
+        id: 'universe_hub',
+        title: 'Open Tempo Universe Hub (v6.0)',
+        subtitle: 'All 14 ADHD, Study, PKM, World Clock & Audit tools',
+        icon: Icons.auto_awesome_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showUniverseHubDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'sfm',
+        title: 'Super Focus Mode (Single-Task Tunnel)',
+        subtitle: '1 task at a time + estimated finish time + overtime bar',
+        icon: Icons.center_focus_strong_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showSuperFocusModeDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'procrastination_wizard',
+        title: 'Procrastination Wizard',
+        subtitle: '3-step blocker diagnosis → 2m micro-step → 5m starter timer',
+        icon: Icons.psychology_alt_rounded,
+        color: TempoColors.amber500,
+        onRun: () => unawaited(showProcrastinationWizardDialog(context)),
+      ),
+      PaletteAction(
+        id: 'decision_breaker',
+        title: 'Task Jar & This-or-That Picker',
+        subtitle: 'Beat decision paralysis with random draw or VS duel',
+        icon: Icons.casino_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showDecisionBreakerDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'spiciness',
+        title: 'Spiciness Task Breaker (1–5 🌶️)',
+        subtitle: 'Break overwhelming tasks into bite-sized steps offline',
+        icon: Icons.local_fire_department_rounded,
+        color: TempoColors.rose500,
+        onRun: () => unawaited(showSpicinessBreakerDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'playlists',
+        title: 'Queued Focus Playlists',
+        subtitle: 'Chained focus timers with mid-run +5m & Skip→End',
+        icon: Icons.queue_music_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showFocusPlaylistDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'flip_clock',
+        title: 'Retro OLED Split-Flap Flip-Clock',
+        subtitle: 'High-contrast desk study clock with Focus Level rating',
+        icon: Icons.av_timer_rounded,
+        color: TempoColors.amber500,
+        onRun: () => unawaited(showFlipClockDialog(context)),
+      ),
+      PaletteAction(
+        id: 'ypt_grid',
+        title: 'YPT 10-Minute Study Grid & Stopwatches',
+        subtitle: 'Per-subject timers & color-coded 10m timelog grid',
+        icon: Icons.grid_on_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showYptStudyGridDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'retro_syllabus',
+        title: 'Retrospective Revision Matrix',
+        subtitle: 'Red/Amber/Green exam syllabus tracker ranked by urgency',
+        icon: Icons.fact_check_rounded,
+        color: TempoColors.emerald500,
+        onRun: () => unawaited(showRetroSyllabusDialog(context)),
+      ),
+      PaletteAction(
+        id: 'flashcards',
+        title: 'FSRS Spaced-Repetition Flashcards',
+        subtitle: 'Active recall cards with Again/Hard/Good/Easy intervals',
+        icon: Icons.style_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showFlashcardsDialog(context)),
+      ),
+      PaletteAction(
+        id: 'journal',
+        title: 'Interstitial Journal (Ctrl+J)',
+        subtitle: 'Timestamped mid-day transition notes with #tags',
+        icon: Icons.edit_note_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showInterstitialJournalDialog(context)),
+      ),
+      PaletteAction(
+        id: 'world_clock',
+        title: 'World Clock & Golden Overlap Finder',
+        subtitle: 'Multi-timezone scrubber with best meeting window finder',
+        icon: Icons.public_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showWorldClockDialog(context)),
+      ),
+      PaletteAction(
+        id: 'focus_pulse',
+        title: 'Focus Pulse & Fragmentation Audit',
+        subtitle: 'A+–D deep-work grade & Swiss-cheese calendar diagnostic',
+        icon: Icons.analytics_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showFocusPulseAndAuditDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'rewards_trophies',
+        title: 'XP Reward Shop, Streak Shields & Trophies',
+        subtitle: 'Spend earned XP guilt-free & protect streaks',
+        icon: Icons.emoji_events_rounded,
+        color: TempoColors.amber500,
+        onRun: () => unawaited(showRewardsAndTrophiesDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'people_cadence',
+        title: 'Stay-in-Touch People Cadence',
+        subtitle: 'Track check-in intervals with friends & mentors',
+        icon: Icons.people_alt_rounded,
+        color: TempoColors.emerald500,
+        onRun: () => unawaited(showPeopleCadenceDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'weekly_budgets',
+        title: 'Weekly Time Budgets & Pace Engine',
+        subtitle: 'Category hour goals with live pace & 1-tap deficit filler',
+        icon: Icons.pie_chart_outline_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showWeeklyBudgetsDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'exam_pacer',
+        title: 'D-Day Exam Pacer & Readiness Gauge',
+        subtitle: 'Links countdowns + syllabus mastery + FSRS cards into daily pace',
+        icon: Icons.school_rounded,
+        color: TempoColors.emerald500,
+        onRun: () => unawaited(showExamPacerDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'mit_board',
+        title: 'Daily MIT Sprint Board (WIP Limit)',
+        subtitle: '3-column Backlog → Today’s Top 3 MITs → Done kanban',
+        icon: Icons.view_kanban_rounded,
+        color: TempoColors.indigo500,
+        onRun: () => unawaited(showSprintBoardDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'batch_import',
+        title: 'Smart Multi-Line Batch Importer',
+        subtitle: 'Paste timetables, tasks, syllabus lines, or flashcards in 1 shot',
+        icon: Icons.playlist_add_rounded,
+        color: TempoColors.amber500,
+        onRun: () => unawaited(showBatchImporterDialog(context, service: widget.service)),
+      ),
+      PaletteAction(
+        id: 'backup_restore',
+        title: 'Universe Backup & Restore (JSON + SHA-256)',
+        subtitle: 'Export/import all 50+ local Tempo stores across Linux & Android',
+        icon: Icons.backup_rounded,
+        color: TempoColors.emerald500,
+        onRun: () => unawaited(showBackupRestoreDialog(context)),
+      ),
+      PaletteAction(
+        id: 'shortcuts',
+        title: 'Keyboard Shortcuts Cheat Sheet (?)',
+        subtitle: 'View all desktop power-user shortcuts',
+        icon: Icons.keyboard_rounded,
+        color: TempoColors.slate500,
+        onRun: () => unawaited(showKeyboardShortcutsDialog(context)),
+      ),
+      PaletteAction(
+        id: 'search',
+        title: 'Classic Calendar Search',
+        subtitle: 'Filter all events & tasks by keyword',
+        icon: Icons.search_rounded,
+        color: TempoColors.slate500,
+        onRun: _openQuickSearch,
+      ),
+    ];
+
+    unawaited(showCommandPaletteDialog(
+      context,
+      service: widget.service,
+      quickActions: actions,
+      onStartFocusTask: (task) {
+        _startFocusForTask(task);
+      },
+      onJumpToEvent: (ev) {
+        setState(() {
+          _selectedDate = CalendarGridHelper.startOfDay(ev.startAt.toLocal());
+          _view = TempoView.day;
+          _inspectedEventId = ev.id;
+        });
+      },
+    ));
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     TempoColorStore.instance.addListener(_onColorsChanged);
+    ForestStore.instance.addListener(_onV5StoreChanged);
+    ProductivityStore.instance.addListener(_onV5StoreChanged);
+    GoalsStore.instance.addListener(_onV5StoreChanged);
+    UniverseStore.instance.addListener(_onV5StoreChanged);
+    UltraOsStore.instance.addListener(_onV5StoreChanged);
     unawaited(TempoColorStore.instance.load());
+    unawaited(ForestStore.instance.ensureLoaded());
+    unawaited(ProductivityStore.instance.ensureLoaded());
+    unawaited(GoalsStore.instance.ensureLoaded());
+    unawaited(UniverseStore.instance.ensureLoaded());
+    unawaited(UltraOsStore.instance.ensureLoaded());
     unawaited(_restorePomodoroState());
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (!mounted) return;
@@ -122,6 +640,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     TempoColorStore.instance.removeListener(_onColorsChanged);
+    ForestStore.instance.removeListener(_onV5StoreChanged);
+    ProductivityStore.instance.removeListener(_onV5StoreChanged);
+    GoalsStore.instance.removeListener(_onV5StoreChanged);
+    UniverseStore.instance.removeListener(_onV5StoreChanged);
+    UltraOsStore.instance.removeListener(_onV5StoreChanged);
     WidgetsBinding.instance.removeObserver(this);
     _clockTimer?.cancel();
     _pomoTimer?.cancel();
@@ -146,11 +669,58 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  // ---------- Pomodoro Logic ----------
+  // ---------- Pomodoro & Focus Studio 2.0 Logic ----------
+
+  bool get _isBreakMode => _focusMode == 'short_break' || _focusMode == 'long_break';
+
+  TempoTask? get _linkedTask {
+    if (_linkedTaskId == null) return null;
+    for (final t in widget.service.tasks) {
+      if (t.id == _linkedTaskId) return t;
+    }
+    return null;
+  }
+
+  TempoEvent? get _linkedEvent {
+    if (_linkedEventId == null) return null;
+    for (final e in widget.service.events) {
+      if (e.id == _linkedEventId) return e;
+    }
+    return null;
+  }
+
+  int _currentElapsedFocusSecs() {
+    if (_focusMode == 'stopwatch') {
+      if (_running && _stopwatchStartedAt != null) {
+        return (_stopwatchElapsedSecs + DateTime.now().difference(_stopwatchStartedAt!).inSeconds).clamp(0, 1440 * 60);
+      }
+      return _stopwatchElapsedSecs.clamp(0, 1440 * 60);
+    }
+    final rem = _running ? _remainingPomoSecs() : _secondsLeft;
+    return (_pomoTotalSecs - rem).clamp(0, _pomoTotalSecs);
+  }
 
   Future<void> _restorePomodoroState() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final savedGoal = prefs.getInt(_dailyGoalKey);
+      if (savedGoal != null && savedGoal >= 15 && savedGoal <= 1440) {
+        _dailyFocusGoalMins = savedGoal;
+      }
+      final savedWeeklyGoal = prefs.getInt(_weeklyGoalKey);
+      if (savedWeeklyGoal != null && savedWeeklyGoal >= 1 && savedWeeklyGoal <= 168) {
+        _weeklyFocusGoalHours = savedWeeklyGoal;
+      }
+      final savedCat = prefs.getString(_pomoCategoryKey);
+      if (savedCat != null && savedCat.trim().isNotEmpty) {
+        _focusCategory = savedCat.trim();
+      }
+      final savedMode = prefs.getString(_pomoModeKey);
+      if (savedMode != null && const {'pomodoro', 'stopwatch', 'short_break', 'long_break'}.contains(savedMode)) {
+        _focusMode = savedMode;
+      }
+      _linkedTaskId = prefs.getString(_pomoLinkedTaskKey);
+      _linkedEventId = prefs.getString(_pomoLinkedEventKey);
       final savedTitle = prefs.getString(_pomoTitleKey);
       if (savedTitle != null &&
           savedTitle.trim().isNotEmpty &&
@@ -163,6 +733,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       final savedTotal = prefs.getInt(_pomoTotalKey);
       if (savedTotal != null && savedTotal >= 60 && savedTotal <= 240 * 60) {
         _pomoTotalSecs = savedTotal;
+      }
+
+      if (_focusMode == 'stopwatch') {
+        if (endMs != null) {
+          final startedAt = DateTime.fromMillisecondsSinceEpoch(endMs);
+          if (!mounted) return;
+          setState(() {
+            _stopwatchStartedAt = startedAt;
+            _stopwatchElapsedSecs = savedSecs ?? 0;
+            _running = true;
+          });
+          _startTicker();
+        } else if (savedSecs != null && savedSecs > 0) {
+          if (!mounted) return;
+          setState(() {
+            _stopwatchElapsedSecs = savedSecs;
+            _running = false;
+          });
+        }
+        return;
       }
 
       if (endMs != null) {
@@ -203,8 +793,28 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_pomoTitleKey, _focusTitle.text.trim());
+      await prefs.setString(_pomoCategoryKey, _focusCategory);
+      await prefs.setString(_pomoModeKey, _focusMode);
+      if (_linkedTaskId != null) {
+        await prefs.setString(_pomoLinkedTaskKey, _linkedTaskId!);
+      } else {
+        await prefs.remove(_pomoLinkedTaskKey);
+      }
+      if (_linkedEventId != null) {
+        await prefs.setString(_pomoLinkedEventKey, _linkedEventId!);
+      } else {
+        await prefs.remove(_pomoLinkedEventKey);
+      }
       await prefs.setInt(_pomoTotalKey, _pomoTotalSecs);
-      if (_running && _pomoEndTime != null) {
+      if (_focusMode == 'stopwatch') {
+        if (_running && _stopwatchStartedAt != null) {
+          await prefs.setInt(_pomoEndKey, _stopwatchStartedAt!.millisecondsSinceEpoch);
+          await prefs.setInt(_pomoSecsKey, _stopwatchElapsedSecs);
+        } else {
+          await prefs.remove(_pomoEndKey);
+          await prefs.setInt(_pomoSecsKey, _stopwatchElapsedSecs);
+        }
+      } else if (_running && _pomoEndTime != null) {
         await prefs.setInt(_pomoEndKey, _pomoEndTime!.millisecondsSinceEpoch);
         await prefs.remove(_pomoSecsKey);
       } else {
@@ -240,14 +850,74 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return ms <= 0 ? 0 : (ms + 999) ~/ 1000;
   }
 
-  Future<void> _completePomodoroSession() async {
-    final title = _focusTitle.text.trim().isEmpty ? 'Deep Work' : _focusTitle.text.trim();
-    final mins = (_pomoTotalSecs / 60).round().clamp(1, 1440);
-    try {
-      await widget.service.logFocus(title, mins);
+  Future<void> _completePomodoroSession({int? overrideMinutes}) async {
+    if (_isBreakMode && overrideMinutes == null) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Logged ${mins}m focus session: "$title"')),
+        SnackBar(
+          content: const Text('Break finished! Ready for your next focus session.'),
+          action: SnackBarAction(label: 'Start 25m', onPressed: () => _setFocusMode('pomodoro')),
+        ),
+      );
+      return;
+    }
+
+    final linkedTask = _linkedTask;
+    final title = _focusTitle.text.trim().isEmpty
+        ? (linkedTask?.title ?? _linkedEvent?.title ?? 'Deep Work')
+        : _focusTitle.text.trim();
+    final mins = (overrideMinutes ?? (_pomoTotalSecs / 60).round()).clamp(1, 1440);
+    final logMode = _focusMode == 'stopwatch' ? 'stopwatch' : 'pomodoro';
+    final pomos = _focusMode == 'stopwatch' ? (mins / 25).round().clamp(0, 50) : math.max(1, (mins / 25).round());
+
+    try {
+      await widget.service.logFocus(
+        title,
+        mins,
+        category: _focusCategory,
+        mode: logMode,
+        pomodoros: pomos,
+      );
+      if (_alsoBlockCalendar) {
+        final endLocal = DateTime.now();
+        final startLocal = endLocal.subtract(Duration(minutes: mins));
+        await widget.service.addEvent(
+          title: title,
+          startLocal: startLocal,
+          endLocal: endLocal,
+          category: _focusCategory,
+          notes: 'Logged from Focus Studio ($logMode · ${mins}m)',
+        );
+      }
+      if (_autoCompleteLinkedTask && linkedTask != null && !linkedTask.done) {
+        await widget.service.toggleTask(linkedTask);
+      }
+      final planted = await ForestStore.instance.plantTree(
+        title: title,
+        minutes: mins,
+        category: _focusCategory,
+        withered: false,
+      );
+      if (!mounted) return;
+      setState(() => _pomoSessionCount += 1);
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '🌳 Grown ${ForestStore.instance.activeSpecies.name} (+${planted.coinsEarned} coins) · ${mins}m "$title"${_alsoBlockCalendar ? ' + Calendar' : ''}',
+          ),
+          action: SnackBarAction(
+            label: 'Reflect',
+            onPressed: () => unawaited(showPostSessionReflectionDialog(
+              context,
+              sessionTitle: title,
+              minutes: mins,
+              coinsEarned: planted.coinsEarned,
+              species: ForestStore.instance.activeSpecies,
+            )),
+          ),
+        ),
       );
     } catch (e) {
       if (!mounted) return;
@@ -257,8 +927,35 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  void _finishAndLogEarly() {
+    final elapsedSecs = _currentElapsedFocusSecs();
+    if (elapsedSecs < 60) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Focus for at least 1 minute before logging, or use "+ Log Manual Slot".')),
+      );
+      return;
+    }
+    final mins = (elapsedSecs / 60).round().clamp(1, 1440);
+    _pomoTimer?.cancel();
+    _pomoEndTime = null;
+    _stopwatchStartedAt = null;
+    setState(() {
+      _running = false;
+      _stopwatchElapsedSecs = 0;
+      _secondsLeft = _pomoTotalSecs;
+    });
+    unawaited(_clearPomodoroPersistence());
+    unawaited(NotificationService.instance.cancelPomodoroEnd());
+    unawaited(_completePomodoroSession(overrideMinutes: mins));
+  }
+
   void _syncPomoClock() {
-    if (!_running || _pomoEndTime == null || !mounted) return;
+    if (!_running || !mounted) return;
+    if (_focusMode == 'stopwatch') {
+      setState(() {});
+      return;
+    }
+    if (_pomoEndTime == null) return;
     final rem = _remainingPomoSecs();
     if (rem <= 0) {
       _pomoTimer?.cancel();
@@ -276,6 +973,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _toggleTimer() {
+    if (_focusMode == 'stopwatch') {
+      if (_running) {
+        _pomoTimer?.cancel();
+        if (_stopwatchStartedAt != null) {
+          _stopwatchElapsedSecs += DateTime.now().difference(_stopwatchStartedAt!).inSeconds;
+          _stopwatchStartedAt = null;
+        }
+        setState(() => _running = false);
+        unawaited(_persistPomodoroState());
+      } else {
+        _stopwatchStartedAt = DateTime.now();
+        setState(() => _running = true);
+        _startTicker();
+        unawaited(_persistPomodoroState());
+      }
+      return;
+    }
+
     if (_running) {
       final rem = _remainingPomoSecs();
       if (rem <= 0) {
@@ -301,11 +1016,39 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void _resetTimer() {
     _pomoTimer?.cancel();
     _pomoEndTime = null;
+    _stopwatchStartedAt = null;
     setState(() {
       _running = false;
+      _stopwatchElapsedSecs = 0;
       _secondsLeft = _pomoTotalSecs;
     });
     unawaited(_clearPomodoroPersistence());
+    unawaited(NotificationService.instance.cancelPomodoroEnd());
+  }
+
+  void _setFocusMode(String mode) {
+    _pomoTimer?.cancel();
+    _pomoEndTime = null;
+    _stopwatchStartedAt = null;
+    setState(() {
+      _focusMode = mode;
+      _running = false;
+      _stopwatchElapsedSecs = 0;
+      if (mode == 'short_break') {
+        _pomoTotalSecs = 5 * 60;
+        _secondsLeft = 5 * 60;
+      } else if (mode == 'long_break') {
+        _pomoTotalSecs = 15 * 60;
+        _secondsLeft = 15 * 60;
+      } else if (mode == 'pomodoro') {
+        if (_pomoTotalSecs == 5 * 60 || _pomoTotalSecs == 15 * 60) {
+          _pomoTotalSecs = 25 * 60;
+        }
+        _secondsLeft = _pomoTotalSecs;
+      }
+    });
+    unawaited(_clearPomodoroPersistence());
+    unawaited(_persistPomodoroState());
     unawaited(NotificationService.instance.cancelPomodoroEnd());
   }
 
@@ -313,6 +1056,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _pomoTimer?.cancel();
     _pomoEndTime = null;
     setState(() {
+      if (_focusMode == 'stopwatch') _focusMode = 'pomodoro';
       _running = false;
       _pomoTotalSecs = mins * 60;
       _secondsLeft = mins * 60;
@@ -321,11 +1065,53 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     unawaited(NotificationService.instance.cancelPomodoroEnd());
   }
 
+  void _linkFocusToTask(TempoTask task) {
+    setState(() {
+      _linkedTaskId = task.id;
+      _linkedEventId = null;
+      _focusTitle.text = task.title;
+      _focusCategory = task.category;
+      if (!_running && _focusMode == 'pomodoro') {
+        final mins = task.durationMins.clamp(5, 180);
+        _pomoTotalSecs = mins * 60;
+        _secondsLeft = mins * 60;
+      }
+    });
+    unawaited(_persistPomodoroState());
+  }
+
+  void _linkFocusToEvent(TempoEvent ev) {
+    setState(() {
+      _linkedEventId = ev.id;
+      _linkedTaskId = null;
+      _focusTitle.text = ev.title;
+      _focusCategory = ev.category;
+      if (!_running && _focusMode == 'pomodoro') {
+        final mins = ev.endAt.difference(ev.startAt).inMinutes.clamp(5, 180);
+        _pomoTotalSecs = mins * 60;
+        _secondsLeft = mins * 60;
+      }
+    });
+    unawaited(_persistPomodoroState());
+  }
+
+  void _clearFocusLink() {
+    setState(() {
+      _linkedTaskId = null;
+      _linkedEventId = null;
+    });
+    unawaited(_persistPomodoroState());
+  }
+
   void _startFocusForTask(TempoTask task) {
     _pomoTimer?.cancel();
     final mins = task.durationMins.clamp(5, 180);
     _focusTitle.text = task.title;
     setState(() {
+      _focusMode = 'pomodoro';
+      _linkedTaskId = task.id;
+      _linkedEventId = null;
+      _focusCategory = task.category;
       _pomoTotalSecs = mins * 60;
       _secondsLeft = mins * 60;
       _pomoEndTime = DateTime.now().add(Duration(seconds: _secondsLeft));
@@ -342,6 +1128,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final mins = ev.endAt.difference(ev.startAt).inMinutes.clamp(5, 180);
     _focusTitle.text = ev.title;
     setState(() {
+      _focusMode = 'pomodoro';
+      _linkedEventId = ev.id;
+      _linkedTaskId = null;
+      _focusCategory = ev.category;
       _pomoTotalSecs = mins * 60;
       _secondsLeft = mins * 60;
       _pomoEndTime = DateTime.now().add(Duration(seconds: _secondsLeft));
@@ -354,9 +1144,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   String _formatTimer(int secs) {
-    final m = (secs ~/ 60).toString().padLeft(2, '0');
+    final h = secs ~/ 3600;
+    final m = ((secs % 3600) ~/ 60).toString().padLeft(2, '0');
     final s = (secs % 60).toString().padLeft(2, '0');
-    return '$m:$s';
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
   }
 
   // ---------- Date Navigation ----------
@@ -462,8 +1253,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openQuickSearch,
-        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openQuickSearch,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.keyJ, control: true): () => unawaited(showInterstitialJournalDialog(context)),
+        const SingleActivator(LogicalKeyboardKey.keyJ, meta: true): () => unawaited(showInterstitialJournalDialog(context)),
         const SingleActivator(LogicalKeyboardKey.escape): () {
           if (_inspectedEventId != null) setState(() => _inspectedEventId = null);
         },
@@ -482,6 +1275,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               },
             ),
         const SingleActivator(LogicalKeyboardKey.slash): () => runIfNotTyping(_openQuickSearch),
+        const SingleActivator(LogicalKeyboardKey.slash, shift: true): () => runIfNotTyping(() => unawaited(showKeyboardShortcutsDialog(context))),
       },
       child: Focus(
         autofocus: true,
@@ -513,6 +1307,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   children: [
                     _buildTopHeader(isDark, wide, surface, border),
                     _buildColorKeyStrip(isDark, wide, surface, border),
+                    _buildProductivityOsStrip(isDark, wide, surface, border),
                     if (!wide && (_view == TempoView.day || _view == TempoView.threeDay || _view == TempoView.week))
                       _buildMobileDraggableTaskTray(isDark, surface, border),
                     Expanded(
@@ -667,20 +1462,27 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             ),
           ),
           if (wide) ...[
-            Container(
-              padding: const EdgeInsets.all(3),
-              decoration: BoxDecoration(color: pillBg, borderRadius: BorderRadius.circular(9)),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _viewTabBtn(TempoView.day, 'Day', isDark),
-                  _viewTabBtn(TempoView.threeDay, '3-Day', isDark),
-                  _viewTabBtn(TempoView.week, 'Week', isDark),
-                  _viewTabBtn(TempoView.month, 'Month', isDark),
-                  _viewTabBtn(TempoView.agenda, 'Agenda', isDark),
-                  _viewTabBtn(TempoView.focus, 'Focus', isDark),
-                  _viewTabBtn(TempoView.reports, 'Reports', isDark),
-                ],
+            Flexible(
+              flex: 0,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(color: pillBg, borderRadius: BorderRadius.circular(9)),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _viewTabBtn(TempoView.day, 'Day', isDark),
+                      _viewTabBtn(TempoView.threeDay, '3-Day', isDark),
+                      _viewTabBtn(TempoView.week, 'Week', isDark),
+                      _viewTabBtn(TempoView.month, 'Month', isDark),
+                      _viewTabBtn(TempoView.agenda, 'Agenda', isDark),
+                      _viewTabBtn(TempoView.focus, 'Focus', isDark),
+                      _viewTabBtn(TempoView.matrix, 'Matrix', isDark),
+                      _viewTabBtn(TempoView.reports, 'Reports', isDark),
+                    ],
+                  ),
+                ),
               ),
             ),
             const SizedBox(width: 8),
@@ -706,7 +1508,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      _formatTimer(_secondsLeft),
+                      _formatTimer(_focusMode == 'stopwatch' ? _currentElapsedFocusSecs() : _secondsLeft),
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
@@ -813,7 +1615,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       onTap: () => setState(() => _view = v),
       borderRadius: BorderRadius.circular(6),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 5),
         decoration: BoxDecoration(
           color: active ? (isDark ? TempoColors.slate900 : Colors.white) : Colors.transparent,
           borderRadius: BorderRadius.circular(6),
@@ -1472,6 +2274,25 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                 style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: isDark ? TempoColors.slate300 : TempoColors.slate600),
                               ),
                             ],
+                            Builder(
+                              builder: (_) {
+                                final loggedMins = widget.service.loggedFocusMinsForTitle(t.title);
+                                if (loggedMins <= 0) return const SizedBox.shrink();
+                                return Padding(
+                                  padding: const EdgeInsets.only(left: 4),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.bolt, size: 11, color: TempoColors.emerald500),
+                                      Text(
+                                        '${loggedMins}m',
+                                        style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: TempoColors.emerald500),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
                           ],
                         ),
                       ),
@@ -1777,6 +2598,251 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildProductivityOsStrip(bool isDark, bool wide, Color surface, Color border) {
+    final pinned = ProductivityStore.instance.pinnedCountdowns;
+    final nearest = pinned.isNotEmpty ? pinned.first : null;
+    final workload = ProductivityStore.instance.computeWorkloadForDay(
+      _selectedDate,
+      widget.service.events,
+      widget.service.tasks,
+    );
+    final loadColor = workload.isOverbooked
+        ? TempoColors.rose500
+        : (workload.isWarning ? TempoColors.amber500 : TempoColors.emerald500);
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(horizontal: wide ? 12 : 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: surface,
+        border: Border(bottom: BorderSide(color: border)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            _osChip(
+              icon: Icons.terminal_rounded,
+              label: wide ? 'Command (Ctrl+K)' : '⌘K',
+              color: TempoColors.slate600,
+              onTap: _openCommandPalette,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.park_rounded,
+              label: 'Forest · ${ForestStore.instance.coins}🪙',
+              color: TempoColors.emerald500,
+              onTap: _openForestGarden,
+              isDark: isDark,
+            ),            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.auto_awesome_rounded,
+              label: '✨ Universe',
+              color: TempoColors.indigo500,
+              onTap: () => unawaited(showUniverseHubDialog(context, service: widget.service)),
+              isDark: isDark,
+            ),            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.view_kanban_rounded,
+              label: 'MIT Board',
+              color: TempoColors.indigo500,
+              onTap: () => unawaited(showSprintBoardDialog(context, service: widget.service)),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.pie_chart_outline_rounded,
+              label: 'Budgets',
+              color: TempoColors.emerald500,
+              onTap: () => unawaited(showWeeklyBudgetsDialog(context, service: widget.service)),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.center_focus_strong_rounded,
+              label: 'SFM',
+              color: TempoColors.indigo500,
+              onTap: () => unawaited(showSuperFocusModeDialog(context, service: widget.service)),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.grid_on_rounded,
+              label: 'Study Grid',
+              color: TempoColors.emerald500,
+              onTap: () => unawaited(showYptStudyGridDialog(context, service: widget.service)),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.edit_note_rounded,
+              label: 'Journal',
+              color: TempoColors.amber500,
+              onTap: () => unawaited(showInterstitialJournalDialog(context)),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.speed_rounded,
+              label: '${workload.totalHours.toStringAsFixed(1)}h / ${workload.capacityHours.toStringAsFixed(0)}h',
+              color: loadColor,
+              onTap: _openMorningPlan,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            if (nearest != null) ...[
+              _osChip(
+                icon: Icons.flag_rounded,
+                label: '${nearest.title} · ${nearest.formattedRemaining()}',
+                color: nearest.daysRemaining() <= 3 ? TempoColors.rose500 : TempoColors.indigo500,
+                onTap: _openCountdowns,
+                isDark: isDark,
+              ),
+              const SizedBox(width: 6),
+            ] else ...[
+              _osChip(
+                icon: Icons.flag_outlined,
+                label: 'Countdowns',
+                color: TempoColors.rose500,
+                onTap: _openCountdowns,
+                isDark: isDark,
+              ),
+              const SizedBox(width: 6),
+            ],
+            _osChip(
+              icon: Icons.wb_sunny_outlined,
+              label: 'Plan',
+              color: TempoColors.amber500,
+              onTap: _openMorningPlan,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.nights_stay_outlined,
+              label: 'Shutdown',
+              color: TempoColors.indigo500,
+              onTap: _openEveningShutdown,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.view_day_outlined,
+              label: 'Templates',
+              color: TempoColors.indigo500,
+              onTap: _openDayTemplates,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.grid_view_rounded,
+              label: 'Matrix',
+              color: _view == TempoView.matrix ? TempoColors.rose500 : TempoColors.slate500,
+              onTap: () => setState(() => _view = TempoView.matrix),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.auto_fix_high_rounded,
+              label: 'Auto-Plan',
+              color: TempoColors.indigo500,
+              onTap: _openAutoScheduler,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.timeline_rounded,
+              label: 'Timeline',
+              color: _view == TempoView.timeline ? TempoColors.emerald500 : TempoColors.slate500,
+              onTap: () => setState(() => _view = TempoView.timeline),
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.emoji_events_outlined,
+              label: 'L${GoalsStore.computeXp(logs: widget.service.focusLogs, tasks: widget.service.tasks, healthyTrees: ForestStore.instance.healthyTreesCount).level} · Goals',
+              color: TempoColors.amber500,
+              onTap: _openGoalsAndXp,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.calendar_view_week_rounded,
+              label: 'Habits',
+              color: TempoColors.emerald500,
+              onTap: _openHabitMatrix,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.swipe_rounded,
+              label: 'Triage',
+              color: TempoColors.rose500,
+              onTap: _openSmartTriage,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.auto_awesome_outlined,
+              label: 'Weekly',
+              color: TempoColors.indigo500,
+              onTap: _openWeeklyReview,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.headphones_rounded,
+              label: 'Sound',
+              color: TempoColors.emerald500,
+              onTap: _openSoundscape,
+              isDark: isDark,
+            ),
+            const SizedBox(width: 6),
+            _osChip(
+              icon: Icons.update_rounded,
+              label: '+15m Push',
+              color: TempoColors.amber500,
+              onTap: () => unawaited(_cascadePushTodayEvents15m()),
+              isDark: isDark,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _osChip({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+    required bool isDark,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(99),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+        decoration: BoxDecoration(
+          color: color.withOpacity(isDark ? 0.16 : 0.09),
+          borderRadius: BorderRadius.circular(99),
+          border: Border.all(color: color.withOpacity(0.32)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 12.5, color: color),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: color),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ---------- Main Canvas Switcher ----------
 
   Widget _buildMainCanvas(bool isDark, bool wide) {
@@ -1791,10 +2857,25 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return _buildMonthView(isDark);
       case TempoView.agenda:
         return _buildAgendaView(isDark);
+      case TempoView.timeline:
+        return StructuredTimelineView(
+          service: widget.service,
+          selectedDate: _selectedDate,
+          onInspectEvent: (ev) => setState(() => _inspectedEventId = ev.id),
+          onCreateInGap: (s, e) => _openEventDialog(initialStart: s, initialEnd: e.difference(s).inMinutes > 60 ? s.add(const Duration(minutes: 60)) : e),
+          onStartFocusForEvent: _startFocusForEvent,
+          onOpenAutoScheduler: _openAutoScheduler,
+        );
       case TempoView.focus:
         return _buildFocusStudio(isDark);
       case TempoView.reports:
         return _buildReportsView(isDark);
+      case TempoView.matrix:
+        return EisenhowerMatrixView(
+          service: widget.service,
+          onStartFocus: _startFocusForTask,
+          onEditTask: (t) => _openTaskDialog(existing: t),
+        );
     }
   }
 
@@ -2887,23 +3968,314 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
-  // ---------- Focus Timer Studio ----------
+  // ---------- Focus Timer Studio 2.0 ----------
+
+  void _deleteFocusLogWithUndo(FocusLog log) {
+    final snapUid = widget.service.userId;
+    unawaited(widget.service.deleteFocusLog(log));
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Deleted focus log "${log.title}" (${log.minutes}m)'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            if (widget.service.userId == snapUid) {
+              unawaited(widget.service.restoreFocusLog(log));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openFocusLinkPicker() async {
+    final openTasks = widget.service.tasks.where((t) => !t.done).toList();
+    final now = DateTime.now();
+    final nearEvents = widget.service.events
+        .where((e) => e.endAt.isAfter(now.subtract(const Duration(days: 7))))
+        .toList()
+      ..sort((a, b) => a.startAt.compareTo(b.startAt));
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Link Focus Session', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+        content: SizedBox(
+          width: 420,
+          height: 380,
+          child: DefaultTabController(
+            length: 2,
+            child: Column(
+              children: [
+                const TabBar(
+                  tabs: [
+                    Tab(text: 'Tasks'),
+                    Tab(text: 'Calendar Events'),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: TabBarView(
+                    children: [
+                      openTasks.isEmpty
+                          ? const Center(child: Text('No open tasks.', style: TextStyle(fontSize: 12.5)))
+                          : ListView.builder(
+                              itemCount: openTasks.length,
+                              itemBuilder: (_, i) {
+                                final t = openTasks[i];
+                                final logged = widget.service.loggedFocusMinsForTitle(t.title);
+                                return ListTile(
+                                  dense: true,
+                                  leading: Icon(Icons.check_circle_outline, size: 18, color: TempoColors.forCategory(t.category)),
+                                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                                  subtitle: Text('${t.priority} · ${t.durationMins}m${logged > 0 ? ' · ${logged}m logged' : ''}', style: const TextStyle(fontSize: 11)),
+                                  onTap: () {
+                                    Navigator.pop(ctx);
+                                    _linkFocusToTask(t);
+                                  },
+                                );
+                              },
+                            ),
+                      nearEvents.isEmpty
+                          ? const Center(child: Text('No recent or upcoming events.', style: TextStyle(fontSize: 12.5)))
+                          : ListView.builder(
+                              itemCount: nearEvents.take(30).length,
+                              itemBuilder: (_, i) {
+                                final e = nearEvents[i];
+                                final mins = e.endAt.difference(e.startAt).inMinutes;
+                                return ListTile(
+                                  dense: true,
+                                  leading: Icon(Icons.event_outlined, size: 18, color: TempoColors.forEvent(e)),
+                                  title: Text(e.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                                  subtitle: Text('${DateFormat('EEE, MMM d · jm').format(e.startAt.toLocal())} · ${mins}m', style: const TextStyle(fontSize: 11)),
+                                  onTap: () {
+                                    Navigator.pop(ctx);
+                                    _linkFocusToEvent(e);
+                                  },
+                                );
+                              },
+                            ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          if (_linkedTaskId != null || _linkedEventId != null)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _clearFocusLink();
+              },
+              child: const Text('Unlink'),
+            ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openManualFocusDialog({FocusLog? existing, TempoTask? prefillTask, TempoEvent? prefillEvent}) async {
+    final res = await showDialog<_ManualFocusResult>(
+      context: context,
+      builder: (_) => _ManualFocusDialog(
+        existing: existing,
+        prefillTask: prefillTask ?? _linkedTask,
+        prefillEvent: prefillEvent ?? _linkedEvent,
+        tasks: widget.service.tasks,
+        events: widget.service.events,
+      ),
+    );
+    if (res == null || !mounted) return;
+    try {
+      if (existing != null) {
+        await widget.service.updateFocusLog(
+          existing.copyWith(
+            title: res.title,
+            loggedDate: res.loggedDate,
+            minutes: res.minutes,
+            category: res.category,
+            mode: res.mode,
+            pomodoros: res.pomodoros,
+          ),
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Updated focus log "${res.title}" (${res.minutes}m)')),
+        );
+      } else {
+        await widget.service.logFocus(
+          res.title,
+          res.minutes,
+          category: res.category,
+          mode: res.mode,
+          pomodoros: res.pomodoros,
+          loggedDate: res.loggedDate,
+        );
+        if (res.alsoAddCalendarBlock) {
+          final startDt = DateTime(
+            res.loggedDate.year,
+            res.loggedDate.month,
+            res.loggedDate.day,
+            res.startTime.hour,
+            res.startTime.minute,
+          );
+          final endDt = startDt.add(Duration(minutes: res.minutes));
+          await widget.service.addEvent(
+            title: res.title,
+            startLocal: startDt,
+            endLocal: endDt,
+            category: res.category,
+            notes: 'Manual focus slot (${res.mode} · ${res.minutes}m)',
+          );
+        }
+        if (res.markLinkedTaskDone && res.linkedTask != null && !res.linkedTask!.done) {
+          await widget.service.toggleTask(res.linkedTask!);
+        }
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Logged ${res.minutes}m manual focus: "${res.title}"${res.alsoAddCalendarBlock ? ' + added to Calendar' : ''}',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save focus log: $e')));
+    }
+  }
 
   Widget _buildFocusStudio(bool isDark) {
-    final progress = _pomoTotalSecs > 0 ? (1 - (_secondsLeft / _pomoTotalSecs)).clamp(0.0, 1.0) : 0.0;
+    final elapsedSecs = _currentElapsedFocusSecs();
+    final progress = _focusMode == 'stopwatch'
+        ? ((elapsedSecs % 3600) / 3600.0).clamp(0.0, 1.0)
+        : (_pomoTotalSecs > 0 ? (1 - (_secondsLeft / _pomoTotalSecs)).clamp(0.0, 1.0) : 0.0);
     final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
     final surface = isDark ? TempoColors.darkCard : Colors.white;
-    final logs = widget.service.focusLogs.take(8).toList();
+    final logs = widget.service.focusLogs.take(30).toList();
+    final today = CalendarGridHelper.startOfDay(DateTime.now());
+    final todayMins = widget.service.focusLogs
+        .where((l) => CalendarGridHelper.isSameDay(l.loggedDate, today))
+        .fold<int>(0, (a, l) => a + l.minutes);
+    final todaySessions = widget.service.focusLogs.where((l) => CalendarGridHelper.isSameDay(l.loggedDate, today)).length;
+    final goalPct = _dailyFocusGoalMins > 0 ? (todayMins / _dailyFocusGoalMins).clamp(0.0, 1.0) : 0.0;
+    final linkedTask = _linkedTask;
+    final linkedEvent = _linkedEvent;
+    final categories = TempoColorStore.instance.categories.map((c) => c.id).toList();
+    final activeCat = categories.contains(_focusCategory) ? _focusCategory : categories.first;
+    final ringColor = _isBreakMode
+        ? TempoColors.emerald500
+        : (_running ? TempoColors.rose500 : TempoColors.forCategory(activeCat));
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(14),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520),
+          constraints: const BoxConstraints(maxWidth: 580),
           child: Column(
             children: [
+              // Daily Focus Progress & Quick Manual Log Header
               Container(
-                padding: const EdgeInsets.all(24),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.local_fire_department, size: 18, color: TempoColors.amber500),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: InkWell(
+                            onTap: () async {
+                              final g = await showCustomNumberDialog(
+                                context,
+                                title: 'Daily Focus Goal',
+                                fieldLabel: 'Target Minutes / Day',
+                                initialValue: _dailyFocusGoalMins,
+                                minValue: 15,
+                                maxValue: 720,
+                                hintText: 'e.g. 120, 180, 240',
+                              );
+                              if (g != null && mounted) {
+                                setState(() => _dailyFocusGoalMins = g);
+                                final prefs = await SharedPreferences.getInstance();
+                                await prefs.setInt(_dailyGoalKey, g);
+                              }
+                            },
+                            child: Text(
+                              'Today: ${todayMins ~/ 60}h ${todayMins % 60}m / ${_dailyFocusGoalMins ~/ 60}h ${_dailyFocusGoalMins % 60}m · $todaySessions sessions',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                        FilledButton.icon(
+                          onPressed: () => _openManualFocusDialog(),
+                          icon: const Icon(Icons.add_task, size: 15),
+                          label: const Text('Log Manual Slot', style: TextStyle(fontSize: 11.5)),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () => unawaited(showFlipClockDialog(context)),
+                          icon: const Icon(Icons.av_timer_rounded, size: 14),
+                          label: const Text('Flip Clock', style: TextStyle(fontSize: 11)),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () => unawaited(showFocusPlaylistDialog(context, service: widget.service)),
+                          icon: const Icon(Icons.queue_music_rounded, size: 14),
+                          label: const Text('Playlists', style: TextStyle(fontSize: 11)),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(99),
+                      child: LinearProgressIndicator(
+                        value: goalPct,
+                        minHeight: 6,
+                        backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                        valueColor: const AlwaysStoppedAnimation(TempoColors.emerald500),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+
+              // Main Timer Card
+              Container(
+                padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
                   color: surface,
                   borderRadius: BorderRadius.circular(18),
@@ -2911,88 +4283,177 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 ),
                 child: Column(
                   children: [
+                    // Mode Switcher
                     Wrap(
                       alignment: WrapAlignment.center,
-                      spacing: 6,
-                      runSpacing: 6,
+                      spacing: 4,
+                      runSpacing: 4,
                       children: [
-                        for (final mins in const [15, 25, 45, 60])
+                        for (final m in const [
+                          ('pomodoro', 'Pomodoro'),
+                          ('stopwatch', 'Flowtime'),
+                          ('short_break', 'Short Break'),
+                          ('long_break', 'Long Break'),
+                        ])
                           ChoiceChip(
-                            label: Text('${mins}m'),
-                            selected: _pomoTotalSecs == mins * 60,
-                            onSelected: (_) => _setFocusPreset(mins),
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            label: Text(m.$2, style: const TextStyle(fontSize: 11)),
+                            selected: _focusMode == m.$1,
+                            onSelected: (_) => _setFocusMode(m.$1),
                           ),
-                        ActionChip(
-                          avatar: const Icon(Icons.edit_outlined, size: 14),
-                          label: Text(
-                            const [15, 25, 45, 60].contains(_pomoTotalSecs ~/ 60)
-                                ? 'Custom'
-                                : '${_pomoTotalSecs ~/ 60}m',
-                          ),
-                          onPressed: () async {
-                            final custom = await showCustomNumberDialog(
-                              context,
-                              title: 'Custom Focus Duration',
-                              fieldLabel: 'Minutes',
-                              initialValue: (_pomoTotalSecs ~/ 60).clamp(1, 240),
-                              minValue: 1,
-                              maxValue: 240,
-                              hintText: 'e.g. 20, 35, 90',
-                            );
-                            if (custom != null && mounted) _setFocusPreset(custom);
-                          },
-                        ),
                       ],
                     ),
-                    const SizedBox(height: 22),
+                    if (_focusMode != 'stopwatch') ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          for (final mins in (_isBreakMode ? const [5, 10, 15, 20] : const [15, 25, 45, 60]))
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              label: Text('${mins}m', style: const TextStyle(fontSize: 10.5)),
+                              selected: _pomoTotalSecs == mins * 60,
+                              onSelected: (_) => _setFocusPreset(mins),
+                            ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            avatar: const Icon(Icons.edit_outlined, size: 13),
+                            label: Text(
+                              (_isBreakMode ? const [5, 10, 15, 20] : const [15, 25, 45, 60]).contains(_pomoTotalSecs ~/ 60)
+                                  ? 'Custom'
+                                  : '${_pomoTotalSecs ~/ 60}m',
+                              style: const TextStyle(fontSize: 10.5),
+                            ),
+                            onPressed: () async {
+                              final custom = await showCustomNumberDialog(
+                                context,
+                                title: 'Custom Timer Duration',
+                                fieldLabel: 'Minutes',
+                                initialValue: (_pomoTotalSecs ~/ 60).clamp(1, 240),
+                                minValue: 1,
+                                maxValue: 240,
+                                hintText: 'e.g. 20, 35, 90',
+                              );
+                              if (custom != null && mounted) _setFocusPreset(custom);
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+
+                    // Live Focus Forest Species Picker Chip
+                    if (!_isBreakMode)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: const Icon(Icons.park_rounded, size: 14, color: TempoColors.emerald500),
+                              label: Text(
+                                '${ForestStore.instance.activeSpecies.name} · ${ForestStore.instance.coins}🪙',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                              ),
+                              onPressed: _openForestGarden,
+                            ),
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: const Icon(Icons.forest_outlined, size: 14, color: TempoColors.indigo500),
+                              label: Text(
+                                'My Forest (${ForestStore.instance.healthyTreesCount})',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                              ),
+                              onPressed: _openForestGarden,
+                            ),
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: const Icon(Icons.headphones_rounded, size: 14, color: TempoColors.amber500),
+                              label: const Text('Sound', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                              onPressed: _openSoundscape,
+                            ),
+                          ],
+                        ),
+                      ),
+
+                    // Timer Ring with Live Growing Tree (compact so Start/Pause stays above the fold on mobile)
                     SizedBox(
-                      width: 210,
-                      height: 210,
+                      width: 152,
+                      height: 152,
                       child: Stack(
                         alignment: Alignment.center,
                         children: [
                           SizedBox(
-                            width: 210,
-                            height: 210,
+                            width: 152,
+                            height: 152,
                             child: CircularProgressIndicator(
                               value: progress,
-                              strokeWidth: 10,
+                              strokeWidth: 9,
                               strokeCap: StrokeCap.round,
                               backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
-                              valueColor: AlwaysStoppedAnimation(_running ? TempoColors.rose500 : TempoColors.indigo600),
+                              valueColor: AlwaysStoppedAnimation(ringColor),
                             ),
                           ),
                           Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              if (!_isBreakMode)
+                                TreeIllustration(
+                                  species: ForestStore.instance.activeSpecies,
+                                  progress: _running ? progress.clamp(0.08, 1.0) : (elapsedSecs > 0 ? progress.clamp(0.15, 1.0) : 0.72),
+                                  size: 52,
+                                  showSoil: false,
+                                ),
                               Text(
-                                _formatTimer(_secondsLeft),
-                                style: const TextStyle(
-                                  fontSize: 44,
+                                _formatTimer(_focusMode == 'stopwatch' ? elapsedSecs : _secondsLeft),
+                                style: TextStyle(
+                                  fontSize: _isBreakMode ? 36 : 26,
                                   fontWeight: FontWeight.w800,
-                                  fontFeatures: [FontFeature.tabularFigures()],
+                                  fontFeatures: const [FontFeature.tabularFigures()],
                                 ),
                               ),
                               Text(
-                                _running ? 'Focusing...' : 'Ready',
-                                style: TextStyle(fontSize: 12, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                                _running
+                                    ? (_isBreakMode ? 'Resting...' : (_focusMode == 'stopwatch' ? 'Flowing...' : 'Focusing...'))
+                                    : (_focusMode == 'stopwatch' ? 'Stopwatch Ready' : 'Ready'),
+                                style: TextStyle(fontSize: 11, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
                               ),
+                              if (!_isBreakMode) ...[
+                                const SizedBox(height: 5),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (var i = 0; i < 4; i++)
+                                      Container(
+                                        width: 7,
+                                        height: 7,
+                                        margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: i < (_pomoSessionCount % 4)
+                                              ? TempoColors.rose500
+                                              : (isDark ? TempoColors.slate700 : TempoColors.slate200),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
                             ],
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 20),
-                    TextField(
-                      controller: _focusTitle,
-                      textAlign: TextAlign.center,
-                      decoration: InputDecoration(
-                        labelText: 'Session Goal',
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
+
+                    // Primary Controls right below ring (always above fold on mobile)
                     Wrap(
                       alignment: WrapAlignment.center,
                       spacing: 10,
@@ -3005,51 +4466,300 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                           style: FilledButton.styleFrom(
                             backgroundColor: TempoColors.indigo600,
                             foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 11),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                           ),
                         ),
+                        if (!_isBreakMode && elapsedSecs >= 60)
+                          FilledButton.tonalIcon(
+                            onPressed: _finishAndLogEarly,
+                            icon: const Icon(Icons.check, size: 18),
+                            label: Text('Finish & Log (${(elapsedSecs / 60).round()}m)'),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        if (!_isBreakMode && _focusMode != 'stopwatch')
+                          OutlinedButton.icon(
+                            onPressed: _extendFocusFlow10m,
+                            icon: const Icon(Icons.more_time_rounded, size: 16),
+                            label: const Text('+10m Flow'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        if (!_isBreakMode)
+                          OutlinedButton.icon(
+                            onPressed: _openDistractionCapture,
+                            icon: const Icon(Icons.bolt_rounded, size: 16, color: TempoColors.amber500),
+                            label: const Text('Distraction'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        if (!_isBreakMode && elapsedSecs >= 30)
+                          OutlinedButton.icon(
+                            onPressed: () => unawaited(_giveUpAndWitherTree()),
+                            icon: const Icon(Icons.park_outlined, size: 16, color: TempoColors.rose500),
+                            label: const Text('Give Up'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TempoColors.rose500,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
                         OutlinedButton.icon(
                           onPressed: _resetTimer,
                           icon: const Icon(Icons.refresh, size: 18),
                           label: const Text('Reset'),
                           style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                           ),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 14),
+
+                    // Linked Task / Event Bar
+                    if (linkedTask != null || linkedEvent != null)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: TempoColors.forCategory(activeCat).withOpacity(isDark ? 0.18 : 0.10),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: TempoColors.forCategory(activeCat).withOpacity(0.45)),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              linkedTask != null ? Icons.link : Icons.event_available,
+                              size: 15,
+                              color: TempoColors.forCategory(activeCat),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                linkedTask != null
+                                    ? 'Linked Task: ${linkedTask.title}'
+                                    : 'Linked Event: ${linkedEvent!.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Change link',
+                              icon: const Icon(Icons.swap_horiz, size: 16),
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                              onPressed: _openFocusLinkPicker,
+                            ),
+                            IconButton(
+                              tooltip: 'Unlink',
+                              icon: const Icon(Icons.close, size: 16),
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                              onPressed: _clearFocusLink,
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: OutlinedButton.icon(
+                            onPressed: _openFocusLinkPicker,
+                            icon: const Icon(Icons.link, size: 15),
+                            label: const Text('Link to Task or Calendar Event', style: TextStyle(fontSize: 11.5)),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // Session Goal + Category
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: TextField(
+                            controller: _focusTitle,
+                            decoration: InputDecoration(
+                              labelText: 'Session Goal / Course / Task',
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          flex: 2,
+                          child: DropdownButtonFormField<String>(
+                            value: activeCat,
+                            isExpanded: true,
+                            decoration: InputDecoration(
+                              labelText: 'Category',
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                            ),
+                            items: [
+                              for (final cat in categories)
+                                DropdownMenuItem(
+                                  value: cat,
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 8,
+                                        height: 8,
+                                        decoration: BoxDecoration(color: TempoColors.forCategory(cat), shape: BoxShape.circle),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          TempoColorStore.instance.labelForCategory(cat),
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) {
+                                setState(() => _focusCategory = v);
+                                unawaited(_persistPomodoroState());
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+
+                    // Smart Automation Toggles
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        FilterChip(
+                          avatar: const Icon(Icons.calendar_today, size: 13),
+                          label: const Text('Also block on Calendar', style: TextStyle(fontSize: 11)),
+                          selected: _alsoBlockCalendar,
+                          onSelected: (v) => setState(() => _alsoBlockCalendar = v),
+                        ),
+                        if (linkedTask != null)
+                          FilterChip(
+                            avatar: const Icon(Icons.check_circle_outline, size: 13),
+                            label: const Text('Auto-complete task', style: TextStyle(fontSize: 11)),
+                            selected: _autoCompleteLinkedTask,
+                            onSelected: (v) => setState(() => _autoCompleteLinkedTask = v),
+                          ),
+                      ],
+                    ),
                   ],
                 ),
               ),
-              if (logs.isNotEmpty) ...[
-                const SizedBox(height: 20),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Recent Focus Sessions', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: isDark ? TempoColors.slate200 : TempoColors.slate800)),
-                ),
-                const SizedBox(height: 8),
-                for (final l in logs)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 6),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: surface,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: border),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.bolt, size: 16, color: TempoColors.emerald500),
-                        const SizedBox(width: 8),
-                        Expanded(child: Text(l.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600))),
-                        const SizedBox(width: 8),
-                        Text('${l.minutes}m · ${formatYmd(l.loggedDate)}', style: TextStyle(fontSize: 11, color: isDark ? TempoColors.slate400 : TempoColors.slate500)),
-                      ],
+
+              // Focus Log History (Editable & Deletable)
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Focus Log History (${widget.service.focusLogs.length})',
+                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: isDark ? TempoColors.slate200 : TempoColors.slate800),
                     ),
                   ),
-              ],
+                  TextButton.icon(
+                    onPressed: () => _openManualFocusDialog(),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('Add Past Slot', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              if (logs.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: border),
+                  ),
+                  child: Text(
+                    'No focus sessions logged yet. Start a Pomodoro/Flowtime timer or click "Log Manual Slot" to backfill work you already did.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                  ),
+                )
+              else
+                for (final l in logs)
+                  InkWell(
+                    onTap: () => _openManualFocusDialog(existing: l),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: border),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(color: TempoColors.forCategory(l.category), shape: BoxShape.circle),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(l.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${TempoColorStore.instance.labelForCategory(l.category)} · ${l.mode}${l.pomodoros > 0 ? ' · ${l.pomodoros} pomo' : ''} · ${formatYmd(l.loggedDate)}',
+                                  style: TextStyle(fontSize: 10.5, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text('${l.minutes}m', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: TempoColors.emerald500)),
+                          IconButton(
+                            tooltip: 'Edit log',
+                            icon: const Icon(Icons.edit_outlined, size: 15),
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                            onPressed: () => _openManualFocusDialog(existing: l),
+                          ),
+                          IconButton(
+                            tooltip: 'Delete log',
+                            icon: const Icon(Icons.delete_outline, size: 15),
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                            onPressed: () => _deleteFocusLogWithUndo(l),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
             ],
           ),
         ),
@@ -3061,25 +4771,636 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildReportsView(bool isDark) {
     final allReports = widget.service.allReports;
-    final doneTasks = widget.service.tasks.where((t) => t.done).length;
-    final totalTasks = widget.service.tasks.length;
-    final totalFocusMins = widget.service.focusLogs.fold<int>(0, (acc, f) => acc + f.minutes);
+    final wow = AnalyticsEngine.computeWeeklyComparison(
+      widget.service.events,
+      widget.service.tasks,
+      widget.service.focusLogs,
+    );
+    final hm = AnalyticsEngine.computeHeatmap(
+      widget.service.events,
+      widget.service.focusLogs,
+    );
+    final wowSign = wow.focusDeltaHours >= 0 ? '+' : '';
+    final weeklyPct = _weeklyFocusGoalHours > 0
+        ? (wow.thisWeekFocusHours / _weeklyFocusGoalHours).clamp(0.0, 1.0)
+        : 0.0;
+    final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
+    final surface = isDark ? TempoColors.darkCard : Colors.white;
 
     return ListView(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(16),
       children: [
         Wrap(
-          spacing: 12,
-          runSpacing: 12,
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            _kpiCard('Scheduled Events', '${widget.service.events.length}', TempoColors.indigo600, isDark),
-            _kpiCard('Focus Logged', '${(totalFocusMins / 60).toStringAsFixed(1)}h', TempoColors.emerald500, isDark),
-            _kpiCard('Tasks Done', '$doneTasks / $totalTasks', TempoColors.violet500, isDark),
-            _kpiCard('Custom Reports', '${widget.service.customReports.length}', TempoColors.sky500, isDark),
+            const Text('Reports, Analytics & Tracking', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _openManualFocusDialog(),
+                  icon: const Icon(Icons.bolt, size: 15),
+                  label: const Text('Log Focus', style: TextStyle(fontSize: 12)),
+                ),
+                FilledButton.icon(
+                  onPressed: () => _openReportDialog(),
+                  icon: const Icon(Icons.add_chart, size: 16),
+                  label: const Text('New Report', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
           ],
         ),
-        const SizedBox(height: 16),
-        for (final cfg in allReports) _buildReportCard(cfg, isDark, isCustom: !cfg.isBuiltIn),
+        const SizedBox(height: 10),
+        // Sub-tab switcher: Programmable Reports | Deep Analytics | Habits & Export
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            ChoiceChip(
+              avatar: const Icon(Icons.bar_chart, size: 15),
+              label: const Text('Reports', style: TextStyle(fontSize: 12)),
+              selected: _reportsSubTab == 0,
+              onSelected: (_) => setState(() => _reportsSubTab = 0),
+            ),
+            ChoiceChip(
+              avatar: const Icon(Icons.local_fire_department, size: 15),
+              label: const Text('Deep Analytics', style: TextStyle(fontSize: 12)),
+              selected: _reportsSubTab == 1,
+              onSelected: (_) => setState(() => _reportsSubTab = 1),
+            ),
+            ChoiceChip(
+              avatar: const Icon(Icons.track_changes, size: 15),
+              label: const Text('Habits & Export', style: TextStyle(fontSize: 12)),
+              selected: _reportsSubTab == 2,
+              onSelected: (_) => setState(() => _reportsSubTab = 2),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        // Executive KPI Strip
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _kpiCard(
+              'Focus (7d)',
+              '${wow.thisWeekFocusHours.toStringAsFixed(1)}h ($wowSign${wow.focusDeltaHours.toStringAsFixed(1)}h)',
+              TempoColors.emerald500,
+              isDark,
+            ),
+            _kpiCard(
+              'Focus Streak',
+              '${hm.currentStreakDays}d (Best ${hm.longestStreakDays}d)',
+              TempoColors.amber500,
+              isDark,
+            ),
+            _kpiCard(
+              'Deep Work Ratio',
+              '${wow.deepWorkRatioPct.round()}%',
+              TempoColors.indigo600,
+              isDark,
+            ),
+            _kpiCard(
+              'Tasks Done',
+              '${wow.completedTasksCount} / ${wow.completedTasksCount + wow.openTasksCount}',
+              TempoColors.violet500,
+              isDark,
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        // Weekly Goal Progress Strip (tappable to set custom weekly hours)
+        InkWell(
+          onTap: () async {
+            final g = await showCustomNumberDialog(
+              context,
+              title: 'Weekly Focus Goal',
+              fieldLabel: 'Target Hours / Week',
+              initialValue: _weeklyFocusGoalHours,
+              minValue: 1,
+              maxValue: 100,
+              hintText: 'e.g. 10, 14, 25',
+            );
+            if (g != null && mounted) {
+              setState(() => _weeklyFocusGoalHours = g);
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setInt(_weeklyGoalKey, g);
+            }
+          },
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.flag_outlined, size: 15, color: TempoColors.indigo500),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Weekly Focus Goal: ${wow.thisWeekFocusHours.toStringAsFixed(1)}h / ${_weeklyFocusGoalHours}h (${(weeklyPct * 100).round()}%)',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    Text(
+                      'Tap to edit',
+                      style: TextStyle(fontSize: 10.5, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: LinearProgressIndicator(
+                    value: weeklyPct,
+                    minHeight: 6,
+                    backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                    valueColor: AlwaysStoppedAnimation(weeklyPct >= 1.0 ? TempoColors.emerald500 : TempoColors.indigo500),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (_reportsSubTab == 0) ...[
+          for (final cfg in allReports) _buildReportCard(cfg, isDark, isCustom: !cfg.isBuiltIn),
+        ] else if (_reportsSubTab == 1) ...[
+          _buildDeepAnalyticsSection(isDark, hm, wow),
+        ] else ...[
+          _buildHabitsAndExportSection(isDark),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildDeepAnalyticsSection(bool isDark, HeatmapSummary hm, WeeklyComparison wow) {
+    final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
+    final surface = isDark ? TempoColors.darkCard : Colors.white;
+    final muted = isDark ? TempoColors.slate400 : TempoColors.slate500;
+    final pva = AnalyticsEngine.computePlannedVsActual(
+      widget.service.events,
+      widget.service.tasks,
+      widget.service.focusLogs,
+      days: _pvaWindowDays,
+    );
+    final rhythm = AnalyticsEngine.computeRhythm(
+      widget.service.events,
+      widget.service.focusLogs,
+      days: 30,
+    );
+
+    Color heatColor(int level) {
+      switch (level) {
+        case 4:
+          return const Color(0xFF059669);
+        case 3:
+          return TempoColors.emerald500;
+        case 2:
+          return TempoColors.emerald500.withOpacity(0.55);
+        case 1:
+          return TempoColors.emerald500.withOpacity(0.25);
+        default:
+          return isDark ? TempoColors.slate800 : TempoColors.slate100;
+      }
+    }
+
+    final maxWd = rhythm.weekdayHours.values.fold<double>(0.1, (a, b) => b > a ? b : a);
+    final maxWin = rhythm.timeOfDayHours.values.fold<double>(0.1, (a, b) => b > a ? b : a);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // 1. 12-Week Consistency Heatmap
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.only(bottom: 14),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('12-Week Focus Consistency Heatmap', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                  ),
+                  Text(
+                    '${hm.activeDaysLast30}/30d active · Avg ${hm.avgFocusMinsPerActiveDay.round()}m',
+                    style: TextStyle(fontSize: 11, color: muted),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var w = 0; w < 12; w++)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: Column(
+                          children: [
+                            for (var d = 0; d < 7; d++)
+                              if (w * 7 + d < hm.days.length)
+                                Tooltip(
+                                  message:
+                                      '${formatYmd(hm.days[w * 7 + d].date)}: ${hm.days[w * 7 + d].focusMinutes}m focus · ${hm.days[w * 7 + d].scheduledMinutes}m scheduled',
+                                  child: Container(
+                                    width: 15,
+                                    height: 15,
+                                    margin: const EdgeInsets.only(bottom: 4),
+                                    decoration: BoxDecoration(
+                                      color: heatColor(hm.days[w * 7 + d].level),
+                                      borderRadius: BorderRadius.circular(3.5),
+                                    ),
+                                  ),
+                                ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Text('Less ', style: TextStyle(fontSize: 10, color: muted)),
+                  for (var lv = 0; lv <= 4; lv++)
+                    Container(
+                      width: 11,
+                      height: 11,
+                      margin: const EdgeInsets.symmetric(horizontal: 2),
+                      decoration: BoxDecoration(color: heatColor(lv), borderRadius: BorderRadius.circular(2.5)),
+                    ),
+                  Text(' More', style: TextStyle(fontSize: 10, color: muted)),
+                ],
+              ),
+            ],
+          ),
+        ),
+
+        // 2. Planned vs. Actual Execution Tracker
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.only(bottom: 14),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text('Planned vs. Actual Execution', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                  Wrap(
+                    spacing: 4,
+                    children: [
+                      for (final d in const [7, 14, 30])
+                        ChoiceChip(
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          label: Text('${d}d', style: const TextStyle(fontSize: 10.5)),
+                          selected: _pvaWindowDays == d,
+                          onSelected: (_) => setState(() => _pvaWindowDays = d),
+                        ),
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(
+                          const [7, 14, 30].contains(_pvaWindowDays) ? 'Custom' : '${_pvaWindowDays}d',
+                          style: const TextStyle(fontSize: 10.5),
+                        ),
+                        onPressed: () async {
+                          final c = await showCustomNumberDialog(
+                            context,
+                            title: 'Planned vs. Actual Window',
+                            fieldLabel: 'Days',
+                            initialValue: _pvaWindowDays,
+                            minValue: 1,
+                            maxValue: 365,
+                          );
+                          if (c != null && mounted) setState(() => _pvaWindowDays = c);
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (pva.isEmpty)
+                Text('No scheduled events or focus logs in the last $_pvaWindowDays days.', style: TextStyle(fontSize: 12, color: muted))
+              else
+                for (final row in pva) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(color: TempoColors.forCategory(row.category), shape: BoxShape.circle),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                TempoColorStore.instance.labelForCategory(row.category),
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            Text(
+                              'Actual ${row.actualHours.toStringAsFixed(1)}h / Planned ${row.plannedHours.toStringAsFixed(1)}h (${row.executionPct.round()}%)',
+                              style: TextStyle(fontSize: 11, color: muted),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: LinearProgressIndicator(
+                            value: (row.executionPct / 100.0).clamp(0.0, 1.0),
+                            minHeight: 7,
+                            backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                            valueColor: AlwaysStoppedAnimation(TempoColors.forCategory(row.category)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+            ],
+          ),
+        ),
+
+        // 3. Peak Rhythm (Weekday + Time of Day)
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Peak Productivity Rhythm (30d)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text(
+                'Busiest Day: ${rhythm.peakDayLabel} · Peak Window: ${rhythm.peakWindowLabel} · Avg Focus Session: ${rhythm.avgSessionMins.round()}m',
+                style: TextStyle(fontSize: 11.5, color: muted),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  for (var wd = 1; wd <= 7; wd++)
+                    Expanded(
+                      child: Column(
+                        children: [
+                          Text(
+                            '${(rhythm.weekdayHours[wd] ?? 0).toStringAsFixed(1)}h',
+                            style: TextStyle(fontSize: 9.5, color: muted),
+                          ),
+                          const SizedBox(height: 4),
+                          Container(
+                            height: 68 * ((rhythm.weekdayHours[wd] ?? 0) / maxWd).clamp(0.06, 1.0),
+                            width: 18,
+                            decoration: BoxDecoration(
+                              color: TempoColors.indigo500.withOpacity(0.85),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            AnalyticsEngine.weekdayNames[wd - 1],
+                            style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              for (final entry in rhythm.timeOfDayHours.entries)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 110,
+                        child: Text(entry.key, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                      ),
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: LinearProgressIndicator(
+                            value: (entry.value / maxWin).clamp(0.0, 1.0),
+                            minHeight: 6,
+                            backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                            valueColor: const AlwaysStoppedAnimation(TempoColors.sky500),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 40,
+                        child: Text('${entry.value.toStringAsFixed(1)}h', textAlign: TextAlign.right, style: TextStyle(fontSize: 10.5, color: muted)),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHabitsAndExportSection(bool isDark) {
+    final border = isDark ? TempoColors.slate800 : TempoColors.slate200;
+    final surface = isDark ? TempoColors.darkCard : Colors.white;
+    final muted = isDark ? TempoColors.slate400 : TempoColors.slate500;
+    final recurringTasks = widget.service.tasks.where((t) => !t.deleted && t.recurrence != 'none').toList()
+      ..sort((a, b) => b.streak.compareTo(a.streak));
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Habit & Recurring Task Tracker
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.only(bottom: 14),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Habit & Recurring Task Scorecard', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 6),
+              if (recurringTasks.isEmpty)
+                Text(
+                  'Create a task with Daily or Weekly recurrence to track streaks here.',
+                  style: TextStyle(fontSize: 12, color: muted),
+                )
+              else
+                for (final t in recurringTasks)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: isDark ? TempoColors.slate900.withOpacity(0.5) : TempoColors.slate50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: border),
+                    ),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: t.done,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (_) => unawaited(widget.service.toggleTask(t)),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(t.title, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                              Text(
+                                '${t.recurrence.toUpperCase()} · ${TempoColorStore.instance.labelForCategory(t.category)} · ${t.durationMins}m',
+                                style: TextStyle(fontSize: 10.5, color: muted),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: TempoColors.amber500.withOpacity(0.15),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.local_fire_department, size: 13, color: TempoColors.amber500),
+                              const SizedBox(width: 3),
+                              Text('${t.streak}d', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: TempoColors.amber500)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+            ],
+          ),
+        ),
+
+        // Data Export & Audit Center
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Export & Time-Audit Tools', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 6),
+              Text(
+                'Copy structured Markdown or CSV snapshots for Notion, Obsidian, spreadsheets, or AI coaching.',
+                style: TextStyle(fontSize: 11.5, color: muted),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () {
+                      final md = AnalyticsEngine.exportExecutiveMarkdown(
+                        events: widget.service.events,
+                        tasks: widget.service.tasks,
+                        logs: widget.service.focusLogs,
+                        weeklyGoalHours: _weeklyFocusGoalHours.toDouble(),
+                      );
+                      unawaited(Clipboard.setData(ClipboardData(text: md)));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Copied Executive Productivity Summary (Markdown)')),
+                      );
+                    },
+                    icon: const Icon(Icons.summarize_outlined, size: 16),
+                    label: const Text('Copy Executive Summary (MD)', style: TextStyle(fontSize: 12)),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final csv = AnalyticsEngine.exportCsv(
+                        events: widget.service.events,
+                        tasks: widget.service.tasks,
+                        logs: widget.service.focusLogs,
+                      );
+                      unawaited(Clipboard.setData(ClipboardData(text: csv)));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Copied Full Data CSV (Events + Tasks + Focus Logs)')),
+                      );
+                    },
+                    icon: const Icon(Icons.table_chart_outlined, size: 16),
+                    label: const Text('Copy Full CSV', style: TextStyle(fontSize: 12)),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final csv = AnalyticsEngine.exportCsv(
+                        events: const [],
+                        tasks: const [],
+                        logs: widget.service.focusLogs,
+                        includeEvents: false,
+                        includeTasks: false,
+                        includeFocusLogs: true,
+                      );
+                      unawaited(Clipboard.setData(ClipboardData(text: csv)));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Copied Focus Logs CSV')),
+                      );
+                    },
+                    icon: const Icon(Icons.bolt, size: 16),
+                    label: const Text('Copy Focus Logs CSV', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -3105,14 +5426,35 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   Widget _buildReportCard(ReportConfig cfg, bool isDark, {required bool isCustom}) {
-    final rows = ReportEngine.compute(
+    final result = ReportEngine.computeFull(
       cfg,
       widget.service.events,
       widget.service.tasks,
       widget.service.focusLogs,
     );
+    final rows = result.buckets;
+    final items = result.items;
+    final accent = cfg.colorHex != null ? (TempoColorStore.parseHexColor(cfg.colorHex!) ?? TempoColors.indigo600) : null;
     final maxY = rows.isEmpty ? 1.0 : rows.map((r) => r.value).reduce(math.max);
     final safeMaxY = maxY <= 0 ? 1.0 : maxY * 1.25;
+    final muted = isDark ? TempoColors.slate400 : TempoColors.slate500;
+
+    Color bucketColor(int idx, String label) {
+      if (accent != null && rows.length == 1) return accent;
+      if (cfg.groupBy == 'category') return TempoColors.forCategory(label);
+      if (cfg.groupBy == 'priority') return TempoColors.forPriority(label);
+      return TempoColors.swatches[idx % TempoColors.swatches.length];
+    }
+
+    final badgeStyle = TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: muted);
+    Widget metaChip(String text, {Color? tint}) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+          decoration: BoxDecoration(
+            color: (tint ?? (isDark ? TempoColors.slate800 : TempoColors.slate100)).withOpacity(tint != null ? 0.14 : 1.0),
+            borderRadius: BorderRadius.circular(99),
+          ),
+          child: Text(text, style: tint != null ? TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: tint) : badgeStyle),
+        );
 
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
@@ -3120,26 +5462,206 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       decoration: BoxDecoration(
         color: isDark ? TempoColors.darkCard : Colors.white,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: isDark ? TempoColors.slate800 : TempoColors.slate200),
+        border: Border.all(color: accent != null ? accent.withOpacity(0.45) : (isDark ? TempoColors.slate800 : TempoColors.slate200)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
+              if (accent != null) ...[
+                Container(width: 10, height: 10, decoration: BoxDecoration(color: accent, shape: BoxShape.circle)),
+                const SizedBox(width: 8),
+              ],
               Expanded(child: Text(cfg.title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700))),
-              if (isCustom)
+              IconButton(
+                tooltip: 'Copy report as Markdown',
+                icon: const Icon(Icons.copy_outlined, size: 17),
+                onPressed: () {
+                  unawaited(Clipboard.setData(ClipboardData(text: ReportEngine.toMarkdown(cfg, result))));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Copied "${cfg.title}" to clipboard')),
+                  );
+                },
+              ),
+              if (isCustom) ...[
                 IconButton(
+                  tooltip: 'Edit report',
+                  icon: const Icon(Icons.edit_outlined, size: 17),
+                  onPressed: () => _openReportDialog(existing: cfg),
+                ),
+                IconButton(
+                  tooltip: 'Delete report',
                   icon: const Icon(Icons.delete_outline, size: 18),
                   onPressed: () => unawaited(widget.service.deleteReport(cfg)),
                 ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              metaChip(ReportEngine.describeRange(cfg), tint: accent ?? TempoColors.indigo500),
+              metaChip('${cfg.source} · ${cfg.chartType}'),
+              if (cfg.titleQuery.trim().isNotEmpty) metaChip('Filter: ${cfg.titleQuery.trim()}', tint: TempoColors.emerald500),
+              if (cfg.categories.isNotEmpty) metaChip('Cats: ${cfg.categories.join(', ')}'),
+              if (cfg.priorities.isNotEmpty) metaChip('Prio: ${cfg.priorities.join(', ')}'),
+              if (cfg.statusFilter != 'all') metaChip('Status: ${cfg.statusFilter}'),
+              metaChip('Total: ${result.totalValue}${result.unitLabel} (${items.length} items)'),
             ],
           ),
           const SizedBox(height: 12),
-          if (rows.isEmpty)
+          if (cfg.chartType == 'list')
+            items.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    child: Text('No matching items in this range.', style: TextStyle(fontSize: 12, color: muted)),
+                  )
+                : Column(
+                    children: [
+                      for (final it in items.take(40))
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: isDark ? TempoColors.darkSidebar : TempoColors.slate50,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: isDark ? TempoColors.slate800 : TempoColors.slate200),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                it.done ? Icons.check_circle : (it.source == 'tasks' ? Icons.radio_button_unchecked : Icons.event_note),
+                                size: 15,
+                                color: it.done
+                                    ? TempoColors.emerald500
+                                    : (it.colorHex != null
+                                        ? (TempoColorStore.parseHexColor(it.colorHex!) ?? TempoColors.forCategory(it.category))
+                                        : TempoColors.forCategory(it.category)),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      it.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        decoration: it.done ? TextDecoration.lineThrough : null,
+                                      ),
+                                    ),
+                                    Text(it.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: muted)),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                it.minutes >= 60 ? '${(it.minutes / 60).toStringAsFixed(1)}h' : '${it.minutes.round()}m',
+                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent ?? TempoColors.indigo500),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (items.length > 40)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text('+${items.length - 40} more items (Copy Markdown for full list)', style: TextStyle(fontSize: 11, color: muted)),
+                        ),
+                    ],
+                  )
+          else if (rows.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Text('No data in this range yet.', style: TextStyle(fontSize: 12, color: isDark ? TempoColors.slate400 : TempoColors.slate500)),
+              child: Text('No data in this range yet.', style: TextStyle(fontSize: 12, color: muted)),
+            )
+          else if (cfg.chartType == 'summary')
+            Column(
+              children: [
+                for (int i = 0; i < rows.length; i++) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(rows[i].label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                            ),
+                            Text(
+                              '${rows[i].value}${result.unitLabel} (${result.totalValue > 0 ? ((rows[i].value / result.totalValue) * 100).round() : 0}%)',
+                              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent ?? bucketColor(i, rows[i].label)),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: LinearProgressIndicator(
+                            value: maxY > 0 ? (rows[i].value / maxY).clamp(0.0, 1.0) : 0.0,
+                            minHeight: 7,
+                            backgroundColor: isDark ? TempoColors.slate800 : TempoColors.slate100,
+                            valueColor: AlwaysStoppedAnimation(accent ?? bucketColor(i, rows[i].label)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            )
+          else if (cfg.chartType == 'pie')
+            Row(
+              children: [
+                SizedBox(
+                  width: 150,
+                  height: 150,
+                  child: PieChart(
+                    PieChartData(
+                      centerSpaceRadius: 32,
+                      sectionsSpace: 2,
+                      sections: [
+                        for (int i = 0; i < rows.length; i++)
+                          PieChartSectionData(
+                            value: rows[i].value,
+                            color: bucketColor(i, rows[i].label),
+                            radius: 36,
+                            title: result.totalValue > 0 && (rows[i].value / result.totalValue) >= 0.1
+                                ? '${((rows[i].value / result.totalValue) * 100).round()}%'
+                                : '',
+                            titleStyle: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Colors.white),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (int i = 0; i < rows.take(8).length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 5),
+                          child: Row(
+                            children: [
+                              Container(width: 9, height: 9, decoration: BoxDecoration(color: bucketColor(i, rows[i].label), shape: BoxShape.circle)),
+                              const SizedBox(width: 6),
+                              Expanded(child: Text(rows[i].label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600))),
+                              Text('${rows[i].value}${result.unitLabel}', style: TextStyle(fontSize: 11, color: muted)),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             )
           else
             SizedBox(
@@ -3165,7 +5687,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         reservedSize: 34,
                         getTitlesWidget: (v, _) => Text(
                           v.toStringAsFixed(v == v.roundToDouble() ? 0 : 1),
-                          style: TextStyle(fontSize: 10, color: isDark ? TempoColors.slate400 : TempoColors.slate500),
+                          style: TextStyle(fontSize: 10, color: muted),
                         ),
                       ),
                     ),
@@ -3196,7 +5718,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                             toY: rows[i].value,
                             width: 18,
                             borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
-                            color: TempoColors.forCategory(rows[i].label),
+                            color: accent ?? bucketColor(i, rows[i].label),
                           ),
                         ],
                       ),
@@ -3213,7 +5735,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildMobileBottomBar(bool isDark, Color surface, Color border) {
     final idx = switch (_view) {
-      TempoView.week || TempoView.threeDay || TempoView.day || TempoView.month || TempoView.agenda => 0,
+      TempoView.week || TempoView.threeDay || TempoView.day || TempoView.month || TempoView.agenda || TempoView.timeline || TempoView.matrix => 0,
       TempoView.focus => 1,
       TempoView.reports => 2,
     };
@@ -4287,10 +6809,10 @@ Common POST Actions:
     );
   }
 
-  Future<void> _openReportDialog() async {
+  Future<void> _openReportDialog({ReportConfig? existing}) async {
     await showDialog<void>(
       context: context,
-      builder: (_) => _ReportDialog(service: widget.service),
+      builder: (_) => _ReportDialog(service: widget.service, existing: existing),
     );
   }
 }
@@ -5007,129 +7529,429 @@ class _TaskDialogState extends State<_TaskDialog> {
 
 class _ReportDialog extends StatefulWidget {
   final AuthSyncService service;
-  const _ReportDialog({required this.service});
+  final ReportConfig? existing;
+  const _ReportDialog({required this.service, this.existing});
 
   @override
   State<_ReportDialog> createState() => _ReportDialogState();
 }
 
 class _ReportDialogState extends State<_ReportDialog> {
-  final _title = TextEditingController();
+  late final TextEditingController _title;
+  late final TextEditingController _filterCtrl;
   String _source = 'events';
   String _groupBy = 'category';
   String _metric = 'hours';
+  String _chartType = 'bar';
+  String _rangeMode = 'past';
   int _rangeDays = 7;
+  DateTime _customStart = DateTime.now();
+  DateTime _customEnd = DateTime.now().add(const Duration(days: 7));
+  final Set<String> _selectedCategories = {};
+  final Set<String> _selectedPriorities = {};
+  String _statusFilter = 'all';
+  Color? _accentColor;
   String? _titleError;
+
+  @override
+  void initState() {
+    super.initState();
+    final ex = widget.existing;
+    _title = TextEditingController(text: ex?.title ?? '');
+    _filterCtrl = TextEditingController(text: ex?.titleQuery ?? '');
+    if (ex != null) {
+      _source = ex.source;
+      _groupBy = ex.groupBy;
+      _metric = ex.metric;
+      _chartType = ex.chartType;
+      _rangeMode = ex.effectiveRangeMode;
+      _rangeDays = ex.rangeDays;
+      if (ex.startDate != null) {
+        final parsed = DateTime.tryParse(ex.startDate!);
+        if (parsed != null) _customStart = parsed;
+      }
+      if (ex.endDate != null) {
+        final parsed = DateTime.tryParse(ex.endDate!);
+        if (parsed != null) _customEnd = parsed;
+      }
+      _selectedCategories.addAll(ex.categories.map((c) => c.toLowerCase()));
+      _selectedPriorities.addAll(ex.priorities.map((p) => p.toUpperCase()));
+      _statusFilter = ex.statusFilter;
+      if (ex.colorHex != null) _accentColor = TempoColorStore.parseHexColor(ex.colorHex!);
+    }
+  }
 
   @override
   void dispose() {
     _title.dispose();
+    _filterCtrl.dispose();
     super.dispose();
   }
 
   List<DropdownMenuItem<String>> _groupByOptions() {
-    if (_source == 'tasks') {
-      return const [
-        DropdownMenuItem(value: 'priority', child: Text('Priority')),
-        DropdownMenuItem(value: 'status', child: Text('Status')),
-        DropdownMenuItem(value: 'category', child: Text('Category')),
-        DropdownMenuItem(value: 'weekday', child: Text('Day of Week')),
-      ];
-    }
-    if (_source == 'focus_logs') {
-      return const [
-        DropdownMenuItem(value: 'category', child: Text('Category')),
-        DropdownMenuItem(value: 'weekday', child: Text('Day of Week')),
-        DropdownMenuItem(value: 'mode', child: Text('Mode')),
-      ];
-    }
-    return const [
-      DropdownMenuItem(value: 'category', child: Text('Category')),
-      DropdownMenuItem(value: 'weekday', child: Text('Day of Week')),
+    final opts = <DropdownMenuItem<String>>[
+      const DropdownMenuItem(value: 'category', child: Text('Category')),
+      const DropdownMenuItem(value: 'title', child: Text('Title / Course')),
+      const DropdownMenuItem(value: 'weekday', child: Text('Day of Week')),
+      const DropdownMenuItem(value: 'date', child: Text('Date (Timeline)')),
+      const DropdownMenuItem(value: 'status', child: Text('Status (Open / Done)')),
     ];
+    if (_source == 'tasks' || _source == 'combined') {
+      opts.add(const DropdownMenuItem(value: 'priority', child: Text('Priority (P1–P4)')));
+    }
+    if (_source == 'focus_logs' || _source == 'combined') {
+      opts.add(const DropdownMenuItem(value: 'mode', child: Text('Focus Mode')));
+    }
+    if (_source == 'combined') {
+      opts.add(const DropdownMenuItem(value: 'source', child: Text('Source (Events / Tasks / Focus)')));
+    }
+    return opts;
+  }
+
+  void _applyTemplate(String key) {
+    setState(() {
+      _selectedCategories.clear();
+      _selectedPriorities.clear();
+      _statusFilter = 'all';
+      if (key == 'upcoming_classes') {
+        _title.text = 'Upcoming 7d Classes by Course';
+        _source = 'events';
+        _chartType = 'summary';
+        _groupBy = 'title';
+        _metric = 'hours';
+        _rangeMode = 'upcoming';
+        _rangeDays = 7;
+        _selectedCategories.add('study');
+        _filterCtrl.text = '';
+        _accentColor = TempoColors.indigo600;
+      } else if (key == 'course_filter') {
+        _title.text = 'Course Code Tracker';
+        _source = 'events';
+        _chartType = 'list';
+        _groupBy = 'title';
+        _metric = 'hours';
+        _rangeMode = 'upcoming';
+        _rangeDays = 14;
+        _filterCtrl.text = 'COL2016, COL2051';
+        _accentColor = TempoColors.sky500;
+      } else if (key == 'open_tasks') {
+        _title.text = 'Open Priority Task List';
+        _source = 'tasks';
+        _chartType = 'list';
+        _groupBy = 'priority';
+        _metric = 'hours';
+        _rangeMode = 'all';
+        _rangeDays = 0;
+        _statusFilter = 'open';
+        _filterCtrl.text = '';
+        _accentColor = TempoColors.rose500;
+      } else if (key == 'combined') {
+        _title.text = 'All Scheduled + Tasks + Focus';
+        _source = 'combined';
+        _chartType = 'pie';
+        _groupBy = 'source';
+        _metric = 'hours';
+        _rangeMode = 'upcoming';
+        _rangeDays = 7;
+        _filterCtrl.text = '';
+        _accentColor = TempoColors.emerald500;
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final groupOptions = _groupByOptions();
     final effectiveGroupBy = groupOptions.any((item) => item.value == _groupBy) ? _groupBy : groupOptions.first.value!;
+    final categories = TempoColorStore.instance.categories;
 
     return AlertDialog(
-      title: const Text('New Programmable Report'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _title,
-              decoration: InputDecoration(labelText: 'Report Title', errorText: _titleError),
-              onChanged: (_) {
-                if (_titleError != null) setState(() => _titleError = null);
-              },
-            ),
-            DropdownButtonFormField<String>(
-              value: _source,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Source'),
-              items: const [
-                DropdownMenuItem(value: 'events', child: Text('Events')),
-                DropdownMenuItem(value: 'focus_logs', child: Text('Focus Logs')),
-                DropdownMenuItem(value: 'tasks', child: Text('Tasks')),
+      title: Text(widget.existing == null ? 'New Programmable Report' : 'Edit Programmable Report'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (widget.existing == null) ...[
+                const Text('Quick Templates', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ActionChip(label: const Text('Next 7d Classes', style: TextStyle(fontSize: 11)), visualDensity: VisualDensity.compact, onPressed: () => _applyTemplate('upcoming_classes')),
+                    ActionChip(label: const Text('Course Filter', style: TextStyle(fontSize: 11)), visualDensity: VisualDensity.compact, onPressed: () => _applyTemplate('course_filter')),
+                    ActionChip(label: const Text('Open Task List', style: TextStyle(fontSize: 11)), visualDensity: VisualDensity.compact, onPressed: () => _applyTemplate('open_tasks')),
+                    ActionChip(label: const Text('All Combined', style: TextStyle(fontSize: 11)), visualDensity: VisualDensity.compact, onPressed: () => _applyTemplate('combined')),
+                  ],
+                ),
+                const SizedBox(height: 10),
               ],
-              onChanged: (v) => setState(() {
-                _source = v ?? 'events';
-                _metric = _source == 'tasks' ? 'count' : 'hours';
-                _groupBy = _source == 'tasks' ? 'priority' : 'category';
-              }),
-            ),
-            DropdownButtonFormField<String>(
-              value: effectiveGroupBy,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Group By'),
-              items: groupOptions,
-              onChanged: (v) => setState(() => _groupBy = v ?? groupOptions.first.value!),
-            ),
-            DropdownButtonFormField<String>(
-              value: _metric,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Metric'),
-              items: const [
-                DropdownMenuItem(value: 'hours', child: Text('Hours')),
-                DropdownMenuItem(value: 'count', child: Text('Count')),
+              TextField(
+                controller: _title,
+                decoration: InputDecoration(labelText: 'Report Title', errorText: _titleError),
+                onChanged: (_) {
+                  if (_titleError != null) setState(() => _titleError = null);
+                },
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _source,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Data Source'),
+                      items: const [
+                        DropdownMenuItem(value: 'events', child: Text('Scheduled Events')),
+                        DropdownMenuItem(value: 'tasks', child: Text('Tasks / To-Dos')),
+                        DropdownMenuItem(value: 'focus_logs', child: Text('Focus Logs')),
+                        DropdownMenuItem(value: 'combined', child: Text('All Combined')),
+                      ],
+                      onChanged: (v) => setState(() => _source = v ?? 'events'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _chartType,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'View Type'),
+                      items: const [
+                        DropdownMenuItem(value: 'bar', child: Text('Bar Chart')),
+                        DropdownMenuItem(value: 'pie', child: Text('Pie / Donut')),
+                        DropdownMenuItem(value: 'summary', child: Text('Progress Bars')),
+                        DropdownMenuItem(value: 'list', child: Text('Item / Task List')),
+                      ],
+                      onChanged: (v) => setState(() => _chartType = v ?? 'bar'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: effectiveGroupBy,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Group By'),
+                      items: groupOptions,
+                      onChanged: (v) => setState(() => _groupBy = v ?? 'category'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _metric,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Metric'),
+                      items: const [
+                        DropdownMenuItem(value: 'hours', child: Text('Hours')),
+                        DropdownMenuItem(value: 'minutes', child: Text('Minutes')),
+                        DropdownMenuItem(value: 'count', child: Text('Count')),
+                      ],
+                      onChanged: (v) => setState(() => _metric = v ?? 'hours'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: _rangeMode,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Date Range Mode'),
+                items: const [
+                  DropdownMenuItem(value: 'past', child: Text('Past N days')),
+                  DropdownMenuItem(value: 'upcoming', child: Text('Upcoming Next N days')),
+                  DropdownMenuItem(value: 'custom', child: Text('Custom Start → End Dates')),
+                  DropdownMenuItem(value: 'all', child: Text('All Time')),
+                ],
+                onChanged: (v) => setState(() {
+                  _rangeMode = v ?? 'past';
+                  if (_rangeMode == 'all') {
+                    _rangeDays = 0;
+                  } else if (_rangeDays <= 0) {
+                    _rangeDays = 7;
+                  }
+                }),
+              ),
+              if (_rangeMode == 'past' || _rangeMode == 'upcoming') ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final d in const [7, 14, 30, 90])
+                      ChoiceChip(
+                        label: Text('${_rangeMode == 'upcoming' ? 'Next' : 'Last'} ${d}d', style: const TextStyle(fontSize: 11)),
+                        selected: _rangeDays == d,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() => _rangeDays = d),
+                      ),
+                    ActionChip(
+                      avatar: const Icon(Icons.edit_outlined, size: 13),
+                      label: Text(
+                        const [7, 14, 30, 90].contains(_rangeDays) ? 'Custom days' : '${_rangeDays}d',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () async {
+                        final custom = await showCustomNumberDialog(
+                          context,
+                          title: 'Custom Range Days',
+                          fieldLabel: 'Number of days',
+                          initialValue: (_rangeDays <= 0 ? 14 : _rangeDays).clamp(1, 3650),
+                          minValue: 1,
+                          maxValue: 3650,
+                          hintText: 'e.g. 10, 45, 120',
+                        );
+                        if (custom != null && mounted) setState(() => _rangeDays = custom);
+                      },
+                    ),
+                  ],
+                ),
               ],
-              onChanged: (v) => setState(() => _metric = v ?? 'hours'),
-            ),
-            DropdownButtonFormField<int>(
-              value: _rangeDays,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Time Range'),
-              items: [
-                const DropdownMenuItem(value: 7, child: Text('Last 7 days')),
-                const DropdownMenuItem(value: 30, child: Text('Last 30 days')),
-                const DropdownMenuItem(value: 90, child: Text('Last 90 days')),
-                const DropdownMenuItem(value: 0, child: Text('All time')),
-                if (!const [0, 7, 30, 90].contains(_rangeDays))
-                  DropdownMenuItem(value: _rangeDays, child: Text('Last $_rangeDays days')),
-                const DropdownMenuItem(value: -1, child: Text('Custom days...')),
+              if (_rangeMode == 'custom') ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.calendar_today, size: 14),
+                        label: Text('From: ${formatYmd(_customStart)}', style: const TextStyle(fontSize: 11.5)),
+                        onPressed: () async {
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: _customStart,
+                            firstDate: DateTime(2020),
+                            lastDate: DateTime(2035),
+                          );
+                          if (picked != null && mounted) setState(() => _customStart = picked);
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.event, size: 14),
+                        label: Text('To: ${formatYmd(_customEnd)}', style: const TextStyle(fontSize: 11.5)),
+                        onPressed: () async {
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: _customEnd.isBefore(_customStart) ? _customStart : _customEnd,
+                            firstDate: DateTime(2020),
+                            lastDate: DateTime(2035),
+                          );
+                          if (picked != null && mounted) setState(() => _customEnd = picked);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
               ],
-              onChanged: (v) async {
-                if (v == -1) {
-                  final custom = await showCustomNumberDialog(
-                    context,
-                    title: 'Custom Report Range',
-                    fieldLabel: 'Number of days',
-                    initialValue: (_rangeDays <= 0 ? 14 : _rangeDays).clamp(1, 3650),
-                    minValue: 1,
-                    maxValue: 3650,
-                    hintText: 'e.g. 14, 60, 180',
-                  );
-                  if (custom != null && mounted) setState(() => _rangeDays = custom);
-                } else if (v != null) {
-                  setState(() => _rangeDays = v);
-                }
-              },
-            ),
-          ],
+              const SizedBox(height: 10),
+              TextField(
+                controller: _filterCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Filter by Title / Course Code / Keyword',
+                  hintText: 'e.g. COL2016, COL2051, Walk (comma-separated)',
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text('Filter Categories (empty = all)', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  for (final cat in categories)
+                    FilterChip(
+                      label: Text(cat.label, style: const TextStyle(fontSize: 11)),
+                      selected: _selectedCategories.contains(cat.id),
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (sel) => setState(() {
+                        if (sel) {
+                          _selectedCategories.add(cat.id);
+                        } else {
+                          _selectedCategories.remove(cat.id);
+                        }
+                      }),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: _statusFilter,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Status Filter'),
+                items: const [
+                  DropdownMenuItem(value: 'all', child: Text('All')),
+                  DropdownMenuItem(value: 'open', child: Text('Open / Incomplete')),
+                  DropdownMenuItem(value: 'done', child: Text('Completed Only')),
+                ],
+                onChanged: (v) => setState(() => _statusFilter = v ?? 'all'),
+              ),
+              if (_source == 'tasks' || _source == 'combined') ...[
+                const SizedBox(height: 8),
+                const Text('Filter Priorities (empty = all)', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final p in const ['P1', 'P2', 'P3', 'P4'])
+                      FilterChip(
+                        label: Text(p, style: const TextStyle(fontSize: 11)),
+                        selected: _selectedPriorities.contains(p),
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (sel) => setState(() {
+                          if (sel) {
+                            _selectedPriorities.add(p);
+                          } else {
+                            _selectedPriorities.remove(p);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 10),
+              const Text('Custom Accent Color', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Auto', style: TextStyle(fontSize: 11)),
+                    selected: _accentColor == null,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _accentColor = null),
+                  ),
+                  for (final sw in TempoColors.swatches)
+                    InkWell(
+                      onTap: () => setState(() => _accentColor = sw),
+                      borderRadius: BorderRadius.circular(99),
+                      child: Container(
+                        width: 22,
+                        height: 22,
+                        decoration: BoxDecoration(
+                          color: sw,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: _accentColor?.value == sw.value ? Colors.black : Colors.white.withOpacity(0.5),
+                            width: _accentColor?.value == sw.value ? 2.5 : 1,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
       actions: [
@@ -5141,18 +7963,32 @@ class _ReportDialogState extends State<_ReportDialog> {
               setState(() => _titleError = 'Please enter a report title');
               return;
             }
-            unawaited(widget.service.addReport(ReportConfig(
-              id: const Uuid().v4(),
+            final cfg = ReportConfig(
+              id: widget.existing?.id ?? const Uuid().v4(),
               title: t,
               source: _source,
               groupBy: effectiveGroupBy,
               metric: _metric,
-              rangeDays: _rangeDays,
+              rangeDays: _rangeMode == 'all' ? 0 : _rangeDays,
+              rangeMode: _rangeMode,
+              startDate: _rangeMode == 'custom' ? formatYmd(_customStart) : null,
+              endDate: _rangeMode == 'custom' ? formatYmd(_customEnd) : null,
+              chartType: _chartType,
+              titleQuery: _filterCtrl.text.trim(),
+              categories: _selectedCategories.toList()..sort(),
+              priorities: _selectedPriorities.toList()..sort(),
+              statusFilter: _statusFilter,
+              colorHex: _accentColor != null ? TempoColorStore.toHex(_accentColor!) : null,
               updatedAt: DateTime.now().toUtc(),
-            )));
+            );
+            if (widget.existing == null) {
+              unawaited(widget.service.addReport(cfg));
+            } else {
+              unawaited(widget.service.updateReport(cfg));
+            }
             Navigator.pop(context);
           },
-          child: const Text('Create'),
+          child: Text(widget.existing == null ? 'Create' : 'Save'),
         ),
       ],
     );
@@ -5460,6 +8296,363 @@ class _CustomColorPickerDialogState extends State<_CustomColorPickerDialog> {
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
         FilledButton(onPressed: () => Navigator.pop(context, TempoColorStore.parseHexColor(_hexCtrl.text) ?? _hsl.toColor()), child: const Text('Apply Color')),
+      ],
+    );
+  }
+}
+
+class _ManualFocusResult {
+  final String title;
+  final DateTime loggedDate;
+  final int minutes;
+  final String category;
+  final String mode;
+  final int pomodoros;
+  final bool alsoAddCalendarBlock;
+  final TimeOfDay startTime;
+  final TempoTask? linkedTask;
+  final bool markLinkedTaskDone;
+
+  const _ManualFocusResult({
+    required this.title,
+    required this.loggedDate,
+    required this.minutes,
+    required this.category,
+    required this.mode,
+    required this.pomodoros,
+    required this.alsoAddCalendarBlock,
+    required this.startTime,
+    this.linkedTask,
+    this.markLinkedTaskDone = false,
+  });
+}
+
+class _ManualFocusDialog extends StatefulWidget {
+  final FocusLog? existing;
+  final TempoTask? prefillTask;
+  final TempoEvent? prefillEvent;
+  final List<TempoTask> tasks;
+  final List<TempoEvent> events;
+
+  const _ManualFocusDialog({
+    this.existing,
+    this.prefillTask,
+    this.prefillEvent,
+    required this.tasks,
+    required this.events,
+  });
+
+  @override
+  State<_ManualFocusDialog> createState() => _ManualFocusDialogState();
+}
+
+class _ManualFocusDialogState extends State<_ManualFocusDialog> {
+  late final TextEditingController _titleCtrl;
+  late DateTime _loggedDate;
+  late int _minutes;
+  late String _category;
+  late String _mode;
+  late int _pomodoros;
+  bool _useTimeSlot = false;
+  late TimeOfDay _startTime;
+  late TimeOfDay _endTime;
+  bool _alsoAddCalendarBlock = false;
+  bool _markLinkedTaskDone = false;
+  TempoTask? _selectedTask;
+
+  @override
+  void initState() {
+    super.initState();
+    final ex = widget.existing;
+    final now = DateTime.now();
+    _selectedTask = ex == null ? widget.prefillTask : null;
+    _titleCtrl = TextEditingController(
+      text: ex?.title ?? widget.prefillTask?.title ?? widget.prefillEvent?.title ?? '',
+    );
+    _loggedDate = ex?.loggedDate ?? DateTime(now.year, now.month, now.day);
+    _minutes = ex?.minutes ?? widget.prefillTask?.durationMins.clamp(5, 240) ?? 30;
+    _category = ex?.category ?? widget.prefillTask?.category ?? widget.prefillEvent?.category ?? 'focus';
+    _mode = ex?.mode ?? 'manual';
+    _pomodoros = ex?.pomodoros ?? (_minutes / 25).round().clamp(0, 50);
+    final defaultStart = now.subtract(Duration(minutes: _minutes));
+    _startTime = TimeOfDay(hour: defaultStart.hour, minute: defaultStart.minute);
+    _endTime = TimeOfDay(hour: now.hour, minute: now.minute);
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    super.dispose();
+  }
+
+  void _syncMinutesFromSlot() {
+    final s = _startTime.hour * 60 + _startTime.minute;
+    final e = _endTime.hour * 60 + _endTime.minute;
+    final diff = e > s ? e - s : (e + 1440 - s);
+    setState(() {
+      _minutes = diff.clamp(1, 1440);
+      _pomodoros = (_minutes / 25).round().clamp(0, 50);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final categories = TempoColorStore.instance.categories.map((c) => c.id).toList();
+    final safeCat = categories.contains(_category) ? _category : categories.first;
+    final openTasks = widget.tasks.where((t) => !t.done).toList();
+    final isEditing = widget.existing != null;
+
+    return AlertDialog(
+      title: Text(isEditing ? 'Edit Focus Log' : 'Log Manual Focus Slot', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (!isEditing && openTasks.isNotEmpty) ...[
+                DropdownButtonFormField<String?>(
+                  value: _selectedTask?.id,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Link to Task (optional)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: [
+                    const DropdownMenuItem<String?>(value: null, child: Text('None (Standalone Focus Slot)', style: TextStyle(fontSize: 12.5))),
+                    for (final t in openTasks)
+                      DropdownMenuItem<String?>(
+                        value: t.id,
+                        child: Text('${t.title} (${t.durationMins}m)', overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                      ),
+                  ],
+                  onChanged: (id) {
+                    setState(() {
+                      if (id == null) {
+                        _selectedTask = null;
+                      } else {
+                        final t = openTasks.firstWhere((x) => x.id == id);
+                        _selectedTask = t;
+                        _titleCtrl.text = t.title;
+                        _category = t.category;
+                        _minutes = t.durationMins.clamp(1, 1440);
+                        _pomodoros = (_minutes / 25).round().clamp(0, 50);
+                      }
+                    });
+                  },
+                ),
+                const SizedBox(height: 10),
+              ],
+              TextField(
+                controller: _titleCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'What did you focus on?',
+                  hintText: 'e.g. COL2016 Lab Prep, Reading Ch. 4',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: safeCat,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Category', border: OutlineInputBorder(), isDense: true),
+                      items: [
+                        for (final c in categories)
+                          DropdownMenuItem(value: c, child: Text(TempoColorStore.instance.labelForCategory(c), overflow: TextOverflow.ellipsis)),
+                      ],
+                      onChanged: (v) => setState(() => _category = v ?? 'focus'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: const {'manual', 'pomodoro', 'stopwatch', 'deep_work', 'study'}.contains(_mode) ? _mode : 'manual',
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Mode', border: OutlineInputBorder(), isDense: true),
+                      items: const [
+                        DropdownMenuItem(value: 'manual', child: Text('Manual Slot')),
+                        DropdownMenuItem(value: 'pomodoro', child: Text('Pomodoro')),
+                        DropdownMenuItem(value: 'stopwatch', child: Text('Flowtime')),
+                        DropdownMenuItem(value: 'deep_work', child: Text('Deep Work')),
+                        DropdownMenuItem(value: 'study', child: Text('Study')),
+                      ],
+                      onChanged: (v) => setState(() => _mode = v ?? 'manual'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final picked = await showDatePicker(
+                          context: context,
+                          initialDate: _loggedDate,
+                          firstDate: DateTime(2020),
+                          lastDate: DateTime(2035),
+                        );
+                        if (picked != null) setState(() => _loggedDate = picked);
+                      },
+                      icon: const Icon(Icons.calendar_today, size: 14),
+                      label: Text('Date: ${formatYmd(_loggedDate)}', style: const TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final p = await showCustomNumberDialog(
+                        context,
+                        title: 'Pomodoro Count',
+                        fieldLabel: 'Pomodoros',
+                        initialValue: _pomodoros,
+                        minValue: 0,
+                        maxValue: 50,
+                      );
+                      if (p != null) setState(() => _pomodoros = p);
+                    },
+                    icon: const Icon(Icons.timer_outlined, size: 14),
+                    label: Text('$_pomodoros pomo', style: const TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Expanded(child: Text('Duration', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700))),
+                  TextButton(
+                    onPressed: () => setState(() => _useTimeSlot = !_useTimeSlot),
+                    child: Text(_useTimeSlot ? 'Use Minutes' : 'Pick Start–End Time', style: const TextStyle(fontSize: 11.5)),
+                  ),
+                ],
+              ),
+              if (_useTimeSlot) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          final t = await showTimePicker(context: context, initialTime: _startTime);
+                          if (t != null) {
+                            _startTime = t;
+                            _syncMinutesFromSlot();
+                          }
+                        },
+                        child: Text('Start: ${_startTime.format(context)}', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          final t = await showTimePicker(context: context, initialTime: _endTime);
+                          if (t != null) {
+                            _endTime = t;
+                            _syncMinutesFromSlot();
+                          }
+                        },
+                        child: Text('End: ${_endTime.format(context)}', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text('Calculated duration: $_minutes minutes', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                ),
+              ] else ...[
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final m in const [15, 25, 30, 45, 60, 90, 120])
+                      ChoiceChip(
+                        label: Text('${m}m', style: const TextStyle(fontSize: 11)),
+                        selected: _minutes == m,
+                        onSelected: (_) => setState(() {
+                          _minutes = m;
+                          _pomodoros = (m / 25).round().clamp(0, 50);
+                        }),
+                      ),
+                    ActionChip(
+                      avatar: const Icon(Icons.edit_outlined, size: 13),
+                      label: Text(
+                        const [15, 25, 30, 45, 60, 90, 120].contains(_minutes) ? 'Custom' : '${_minutes}m',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      onPressed: () async {
+                        final c = await showCustomNumberDialog(
+                          context,
+                          title: 'Custom Focus Minutes',
+                          fieldLabel: 'Minutes',
+                          initialValue: _minutes,
+                          minValue: 1,
+                          maxValue: 1440,
+                          hintText: 'e.g. 40, 75, 180',
+                        );
+                        if (c != null) {
+                          setState(() {
+                            _minutes = c;
+                            _pomodoros = (c / 25).round().clamp(0, 50);
+                          });
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ],
+              if (!isEditing) ...[
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  value: _alsoAddCalendarBlock,
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Also add block to Calendar timeline', style: TextStyle(fontSize: 12)),
+                  onChanged: (v) => setState(() => _alsoAddCalendarBlock = v ?? false),
+                ),
+                if (_selectedTask != null)
+                  CheckboxListTile(
+                    value: _markLinkedTaskDone,
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('Mark "${_selectedTask!.title}" done', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                    onChanged: (v) => setState(() => _markLinkedTaskDone = v ?? false),
+                  ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () {
+            final title = _titleCtrl.text.trim().isEmpty ? 'Deep Focus' : _titleCtrl.text.trim();
+            Navigator.pop(
+              context,
+              _ManualFocusResult(
+                title: title,
+                loggedDate: _loggedDate,
+                minutes: _minutes.clamp(1, 1440),
+                category: _category,
+                mode: _mode,
+                pomodoros: _pomodoros.clamp(0, 1000),
+                alsoAddCalendarBlock: _alsoAddCalendarBlock,
+                startTime: _startTime,
+                linkedTask: _selectedTask,
+                markLinkedTaskDone: _markLinkedTaskDone,
+              ),
+            );
+          },
+          child: Text(isEditing ? 'Save Changes' : 'Log Focus'),
+        ),
       ],
     );
   }
