@@ -131,6 +131,7 @@ class AuthSyncService extends ChangeNotifier {
     _lastSignedInUserId = userId;
     await _loadLocalCache();
     await TempoColorStore.instance.load(force: true, userId: userId);
+    _bindCategoryCloudHooks();
     await resetRecurringTasksIfNeeded(pushRemote: false);
     unawaited(NotificationService.instance.syncEventReminders(events));
   }
@@ -609,7 +610,8 @@ class AuthSyncService extends ChangeNotifier {
           .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_events', filter: filter, callback: onDbChange)
           .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_tasks', filter: filter, callback: onDbChange)
           .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_focus_logs', filter: filter, callback: onDbChange)
-          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_reports', filter: filter, callback: onDbChange);
+          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_reports', filter: filter, callback: onDbChange)
+          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'tempo_categories', filter: filter, callback: onDbChange);
 
       _channel = ch;
       _subscribedUserId = uid;
@@ -927,6 +929,7 @@ class AuthSyncService extends ChangeNotifier {
             .where((r) => !pendingReportIds.contains(r.id));
         customReports = [...serverReports, ...customReports.where((r) => pendingReportIds.contains(r.id))];
 
+        await _pullCategories(reqUser);
         await resetRecurringTasksIfNeeded(pushRemote: true);
         await _saveLocalCache();
         if (_outbox.isEmpty && (lastError == null || !lastError!.startsWith('Dropped'))) {
@@ -946,6 +949,85 @@ class AuthSyncService extends ChangeNotifier {
         syncing = false;
         notifyListeners();
       }
+    }
+  }
+
+  void _bindCategoryCloudHooks() {
+    TempoColorStore.instance.onCloudUpsertCategory = (cat) async {
+      final uid = userId;
+      if (_disposed || !isSignedIn || uid == null) return;
+      try {
+        await Supabase.instance.client.from('tempo_categories').upsert(
+          {
+            'user_id': uid,
+            'id': cat.id,
+            'label': cat.label,
+            'color_hex': TempoColorStore.toHex(cat.color),
+            'deleted': false,
+          },
+          onConflict: 'user_id,id',
+        );
+      } catch (_) {}
+    };
+    TempoColorStore.instance.onCloudDeleteCategory = (id) async {
+      final uid = userId;
+      if (_disposed || !isSignedIn || uid == null) return;
+      try {
+        await Supabase.instance.client.from('tempo_categories').upsert(
+          {
+            'user_id': uid,
+            'id': id,
+            'label': id,
+            'color_hex': '#4F46E5',
+            'deleted': true,
+          },
+          onConflict: 'user_id,id',
+        );
+      } catch (_) {}
+    };
+    TempoColorStore.instance.onCloudResetCategories = (presets, deletedIds) async {
+      final uid = userId;
+      if (_disposed || !isSignedIn || uid == null) return;
+      try {
+        final rows = <Map<String, dynamic>>[
+          for (final p in presets)
+            {
+              'user_id': uid,
+              'id': p.id,
+              'label': p.label,
+              'color_hex': TempoColorStore.toHex(p.color),
+              'deleted': false,
+            },
+          for (final id in deletedIds)
+            {
+              'user_id': uid,
+              'id': id,
+              'label': id,
+              'color_hex': '#4F46E5',
+              'deleted': true,
+            },
+        ];
+        if (rows.isNotEmpty) {
+          await Supabase.instance.client.from('tempo_categories').upsert(rows, onConflict: 'user_id,id');
+        }
+      } catch (_) {}
+    };
+  }
+
+  Future<void> _pullCategories(String reqUser) async {
+    if (_disposed || !isSignedIn || userId != reqUser) return;
+    try {
+      final raw = await Supabase.instance.client
+          .from('tempo_categories')
+          .select('id, label, color_hex, deleted')
+          .eq('user_id', reqUser)
+          .order('id', ascending: true);
+      final rows = (raw as List).whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+      if (!_disposed && userId == reqUser) {
+        await TempoColorStore.instance.applyCloudCategories(rows);
+      }
+    } catch (_) {
+      // Gracefully ignore if tempo_categories table is not yet migrated on an older backend
     }
   }
 

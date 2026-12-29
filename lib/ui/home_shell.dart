@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -44,7 +45,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   static const _pomoSecsKey = 'tempo_pomo_v4_secs_left';
   static const _pomoTitleKey = 'tempo_pomo_v4_title';
   static const _pomoTotalKey = 'tempo_pomo_v4_total_secs';
-  static const _hourHeight = 58.0;
+  static const _hourHeight = 72.0;
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final ScrollController _gridScroll = ScrollController(initialScrollOffset: 7.5 * _hourHeight);
@@ -2207,62 +2208,73 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                  // Full-column tap (15-min snap) + click-and-drag to paint custom duration
+                  // Full-column tap (15-min snap) + mouse-only click-and-drag to paint custom duration
+                  // Restricting VerticalDragGestureRecognizer to PointerDeviceKind.mouse ensures two-finger
+                  // trackpad scrolling (PointerDeviceKind.trackpad) and touch scrolling pass straight to the ScrollView.
                   Positioned.fill(
-                    child: GestureDetector(
+                    child: RawGestureDetector(
                       behavior: HitTestBehavior.translucent,
-                      onTapUp: (details) {
-                        final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
-                        final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15);
-                        final start = DateTime(day.year, day.month, day.day, snapped ~/ 60, snapped % 60);
-                        _openEventDialog(
-                          initialStart: start,
-                          initialEnd: start.add(Duration(minutes: _defaultDurationMins)),
-                        );
+                      gestures: <Type, GestureRecognizerFactory>{
+                        TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                          () => TapGestureRecognizer(),
+                          (TapGestureRecognizer instance) {
+                            instance.onTapUp = (details) {
+                              final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                              final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15);
+                              final start = DateTime(day.year, day.month, day.day, snapped ~/ 60, snapped % 60);
+                              _openEventDialog(
+                                initialStart: start,
+                                initialEnd: start.add(Duration(minutes: _defaultDurationMins)),
+                              );
+                            };
+                          },
+                        ),
+                        if (wide)
+                          VerticalDragGestureRecognizer:
+                              GestureRecognizerFactoryWithHandlers<VerticalDragGestureRecognizer>(
+                            () => VerticalDragGestureRecognizer(
+                              supportedDevices: const <PointerDeviceKind>{PointerDeviceKind.mouse},
+                            ),
+                            (VerticalDragGestureRecognizer instance) {
+                              instance
+                                ..onStart = (details) {
+                                  final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                                  final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15).toDouble();
+                                  setState(() {
+                                    _paintDay = day;
+                                    _paintAnchorMins = snapped;
+                                    _paintCurrentMins = (snapped + 30).clamp(15, 24 * 60.0);
+                                  });
+                                }
+                                ..onUpdate = (details) {
+                                  if (_paintDay == null || !CalendarGridHelper.isSameDay(_paintDay!, day)) return;
+                                  final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
+                                  final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15, maxVal: 24 * 60).toDouble();
+                                  setState(() => _paintCurrentMins = snapped);
+                                }
+                                ..onCancel = () {
+                                  setState(() {
+                                    _paintDay = null;
+                                    _paintAnchorMins = null;
+                                    _paintCurrentMins = null;
+                                  });
+                                }
+                                ..onEnd = (_) {
+                                  if (_paintDay == null || _paintAnchorMins == null || _paintCurrentMins == null) return;
+                                  final startM = math.min(_paintAnchorMins!, _paintCurrentMins!).round();
+                                  final endM = math.max(_paintAnchorMins!, _paintCurrentMins!).round();
+                                  final durM = (endM - startM).clamp(15, 24 * 60);
+                                  setState(() {
+                                    _paintDay = null;
+                                    _paintAnchorMins = null;
+                                    _paintCurrentMins = null;
+                                  });
+                                  final start = DateTime(day.year, day.month, day.day, startM ~/ 60, startM % 60);
+                                  _openEventDialog(initialStart: start, initialEnd: start.add(Duration(minutes: durM)));
+                                };
+                            },
+                          ),
                       },
-                      onVerticalDragStart: wide
-                          ? (details) {
-                              final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
-                              final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15).toDouble();
-                              setState(() {
-                                _paintDay = day;
-                                _paintAnchorMins = snapped;
-                                _paintCurrentMins = (snapped + 30).clamp(15, 24 * 60.0);
-                              });
-                            }
-                          : null,
-                      onVerticalDragUpdate: wide
-                          ? (details) {
-                              if (_paintDay == null || !CalendarGridHelper.isSameDay(_paintDay!, day)) return;
-                              final rawMins = (details.localPosition.dy / _hourHeight) * 60.0;
-                              final snapped = CalendarGridHelper.snapMinutes(rawMins, step: 15, maxVal: 24 * 60).toDouble();
-                              setState(() => _paintCurrentMins = snapped);
-                            }
-                          : null,
-                      onVerticalDragCancel: wide
-                          ? () {
-                              setState(() {
-                                _paintDay = null;
-                                _paintAnchorMins = null;
-                                _paintCurrentMins = null;
-                              });
-                            }
-                          : null,
-                      onVerticalDragEnd: wide
-                          ? (_) {
-                              if (_paintDay == null || _paintAnchorMins == null || _paintCurrentMins == null) return;
-                              final startM = math.min(_paintAnchorMins!, _paintCurrentMins!).round();
-                              final endM = math.max(_paintAnchorMins!, _paintCurrentMins!).round();
-                              final durM = (endM - startM).clamp(15, 24 * 60);
-                              setState(() {
-                                _paintDay = null;
-                                _paintAnchorMins = null;
-                                _paintCurrentMins = null;
-                              });
-                              final start = DateTime(day.year, day.month, day.day, startM ~/ 60, startM % 60);
-                              _openEventDialog(initialStart: start, initialEnd: start.add(Duration(minutes: durM)));
-                            }
-                          : null,
                     ),
                   ),
                   // Optional Free Slots overlay (tap any open gap between classes to book it)
@@ -2277,7 +2289,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         top: (slot.start.hour * 60 + slot.start.minute) * _hourHeight / 60.0 + 2,
                         left: 3,
                         right: 3,
-                        height: (slot.minutes * _hourHeight / 60.0 - 4).clamp(22.0, 24 * _hourHeight),
+                        height: (slot.minutes * _hourHeight / 60.0 - 4).clamp(14.0, 24 * _hourHeight),
                         child: InkWell(
                           onTap: () => _openEventDialog(initialStart: slot.start, initialEnd: slot.end),
                           borderRadius: BorderRadius.circular(6),
@@ -2324,7 +2336,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                           top: (sM / 60.0) * _hourHeight,
                           left: 2,
                           right: 2,
-                          height: math.max(22.0, ((eM - sM) / 60.0) * _hourHeight),
+                          height: math.max(16.0, ((eM - sM) / 60.0) * _hourHeight),
                           child: IgnorePointer(
                             child: Container(
                               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -2429,7 +2441,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final effectiveEndMins = isResizingThis ? _resizingEndMinutes! : occ.endMinutes;
     final top = (occ.startMinutes / 60.0) * _hourHeight + 1;
     final rawHeight = ((effectiveEndMins - occ.startMinutes) / 60.0) * _hourHeight - 2;
-    final height = math.max(22.0, rawHeight);
+    final height = math.max(12.0, rawHeight);
+    final isUltraCompact = height < 22;
 
     final slotW = (colWidth - 4) / item.colCount;
     final left = 2.0 + (item.col * slotW);
@@ -2453,7 +2466,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               children: [
                 Positioned.fill(
                   child: Container(
-                    padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 6, vertical: height < 32 ? 2 : 4),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 3 : 6,
+                      vertical: isUltraCompact ? 0 : (height < 32 ? 2 : 4),
+                    ),
                     decoration: BoxDecoration(
                       color: color.withOpacity(isDark ? (isSelected ? 0.34 : 0.24) : (isSelected ? 0.22 : 0.13)),
                       border: Border(
@@ -2464,12 +2480,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       ),
                     ),
                     child: Column(
+                      mainAxisAlignment: isUltraCompact ? MainAxisAlignment.center : MainAxisAlignment.start,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
                           children: [
                             if (e.completed) ...[
-                              const Icon(Icons.check_circle, size: 11, color: TempoColors.emerald500),
+                              Icon(Icons.check_circle, size: isUltraCompact ? 9 : 11, color: TempoColors.emerald500),
                               const SizedBox(width: 3),
                             ],
                             Expanded(
@@ -2478,9 +2495,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                 maxLines: height > 52 ? 2 : 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: compact ? 9.5 : 11,
+                                  fontSize: isUltraCompact ? (compact ? 8.5 : 9.5) : (compact ? 9.5 : 11),
                                   fontWeight: FontWeight.w700,
-                                  height: 1.15,
+                                  height: isUltraCompact ? 1.05 : 1.15,
                                   decoration: e.completed ? TextDecoration.lineThrough : null,
                                   color: isDark ? Colors.white : TempoColors.slate900,
                                 ),
@@ -2488,7 +2505,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                             ),
                             if (e.reminderMode == 'alarm' && e.reminderMins != null && !compact) ...[
                               const SizedBox(width: 2),
-                              const Icon(Icons.alarm, size: 11, color: TempoColors.rose500),
+                              Icon(Icons.alarm, size: isUltraCompact ? 9 : 11, color: TempoColors.rose500),
                             ],
                           ],
                         ),

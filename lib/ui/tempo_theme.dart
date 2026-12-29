@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -58,6 +59,11 @@ class TempoColorStore extends ChangeNotifier {
   List<TempoCategory> _categories = List<TempoCategory>.from(defaultPresets);
   Map<String, int> _eventColors = {};
   bool _loaded = false;
+
+  /// Optional cloud sync hooks wired by [AuthSyncService] for `tempo_categories`.
+  Future<void> Function(TempoCategory cat)? onCloudUpsertCategory;
+  Future<void> Function(String id)? onCloudDeleteCategory;
+  Future<void> Function(List<TempoCategory> presets, List<String> deletedIds)? onCloudResetCategories;
 
   List<TempoCategory> get categories => List.unmodifiable(_categories);
   Map<String, int> get eventColors => Map.unmodifiable(_eventColors);
@@ -120,7 +126,40 @@ class TempoColorStore extends ChangeNotifier {
     _categories = List<TempoCategory>.from(defaultPresets);
     _eventColors = {};
     _loaded = false;
+    onCloudUpsertCategory = null;
+    onCloudDeleteCategory = null;
+    onCloudResetCategories = null;
     notifyListeners();
+  }
+
+  /// Merges cloud `tempo_categories` rows over default presets and persists locally.
+  /// If [rows] is empty, keeps existing local/default categories intact.
+  Future<void> applyCloudCategories(List<Map<String, dynamic>> rows) async {
+    if (rows.isEmpty) return;
+    final merged = <String, TempoCategory>{
+      for (final p in defaultPresets) p.id: p,
+    };
+    for (final r in rows) {
+      final id = (r['id'] as String? ?? '').trim().toLowerCase();
+      if (id.isEmpty) continue;
+      if (r['deleted'] == true) {
+        merged.remove(id);
+        continue;
+      }
+      final rawLabel = (r['label'] as String? ?? id).trim();
+      final rawHex = (r['color_hex'] as String? ?? '').trim();
+      final parsedColor = parseHexColor(rawHex);
+      final fallbackColor = merged[id]?.colorValue ?? 0xFF4F46E5;
+      merged[id] = TempoCategory(
+        id: id,
+        label: rawLabel.isEmpty ? id : rawLabel,
+        colorValue: parsedColor != null ? (0xFF000000 | (parsedColor.value & 0x00FFFFFF)) : fallbackColor,
+      );
+    }
+    _categories = merged.values.toList();
+    _loaded = true;
+    notifyListeners();
+    await _persist();
   }
 
   Future<void> _persist() async {
@@ -161,6 +200,8 @@ class TempoColorStore extends ChangeNotifier {
     }
     notifyListeners();
     await _persist();
+    final cb = onCloudUpsertCategory;
+    if (cb != null) unawaited(cb(updated).catchError((_) {}));
     return updated;
   }
 
@@ -169,12 +210,18 @@ class TempoColorStore extends ChangeNotifier {
     _categories = _categories.where((c) => c.id != key).toList();
     notifyListeners();
     await _persist();
+    final cb = onCloudDeleteCategory;
+    if (cb != null) unawaited(cb(key).catchError((_) {}));
   }
 
   Future<void> resetToPresets() async {
+    final defaultIds = defaultPresets.map((p) => p.id).toSet();
+    final removedCustomIds = _categories.where((c) => !defaultIds.contains(c.id)).map((c) => c.id).toList();
     _categories = List<TempoCategory>.from(defaultPresets);
     notifyListeners();
     await _persist();
+    final cb = onCloudResetCategories;
+    if (cb != null) unawaited(cb(defaultPresets, removedCustomIds).catchError((_) {}));
   }
 
   Future<void> setEventColor(String eventId, Color? color) async {

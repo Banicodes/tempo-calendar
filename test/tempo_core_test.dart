@@ -759,5 +759,33 @@ void main() {
       expect(snap.contains('apply_schedule_plan'), isTrue);
       expect(snap.contains('free_slots'), isTrue);
     });
+
+    test('TempoColorStore cloud sync merges custom categories, overrides presets, honors deletes, and fires hooks', () async {
+      TempoColorStore.instance.resetInMemoryForTest();
+      final upserted = <String>[];
+      final deleted = <String>[];
+      TempoColorStore.instance.onCloudUpsertCategory = (cat) async => upserted.add('${cat.id}:${TempoColorStore.toHex(cat.color)}');
+      TempoColorStore.instance.onCloudDeleteCategory = (id) async => deleted.add(id);
+
+      // Empty cloud list preserves default presets
+      await TempoColorStore.instance.applyCloudCategories(const []);
+      expect(TempoColorStore.instance.categories.length, TempoColorStore.defaultPresets.length);
+
+      // Cloud rows add custom categories, recolor a preset, and hide a soft-deleted preset
+      await TempoColorStore.instance.applyCloudCategories([
+        {'id': 'health', 'label': 'Health & Walk', 'color_hex': '#10B981', 'deleted': false},
+        {'id': 'study', 'label': 'Academics', 'color_hex': '#2563EB', 'deleted': false},
+        {'id': 'meeting', 'label': 'Meeting', 'color_hex': '#F59E0B', 'deleted': true},
+      ]);
+      expect(TempoColorStore.instance.labelForCategory('health'), 'Health & Walk');
+      expect(TempoColorStore.toHex(TempoColorStore.instance.colorForCategory('study')), '#2563EB');
+      expect(TempoColorStore.instance.categories.any((c) => c.id == 'meeting'), isFalse);
+
+      // Local mutations invoke cloud hooks
+      await TempoColorStore.instance.addOrUpdateCategory('Meals', const Color(0xFFF59E0B));
+      expect(upserted, contains('meals:#F59E0B'));
+      await TempoColorStore.instance.deleteCategory('meals');
+      expect(deleted, contains('meals'));
+    });
   });
 }

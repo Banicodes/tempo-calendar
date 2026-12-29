@@ -418,4 +418,41 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Free ·'), findsWidgets);
   });
+
+  testWidgets('v4.3.2: Back-to-back 15-min and 50-min events render with clean gap and zero visual overlap', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final service = AuthSyncService();
+    await service.initLocal(supabaseReady: false);
+    final today = DateTime.now();
+    await service.addEvent(
+      title: 'Walk to Campus',
+      startLocal: DateTime(today.year, today.month, today.day, 7, 45),
+      endLocal: DateTime(today.year, today.month, today.day, 8, 0),
+      category: 'health',
+    );
+    await service.addEvent(
+      title: 'SBL1100: Intro to Biology',
+      startLocal: DateTime(today.year, today.month, today.day, 8, 0),
+      endLocal: DateTime(today.year, today.month, today.day, 8, 50),
+      category: 'study',
+    );
+
+    await tester.pumpWidget(TempoApp(service: service));
+    await tester.pumpAndSettle();
+
+    final walkText = find.text('Walk to Campus').first;
+    final classText = find.text('SBL1100: Intro to Biology').first;
+    final walkCard = find.ancestor(of: walkText, matching: find.byType(ClipRRect)).first;
+    final classCard = find.ancestor(of: classText, matching: find.byType(ClipRRect)).first;
+
+    final walkRect = tester.getRect(walkCard);
+    final classRect = tester.getRect(classCard);
+
+    // 15-min block must end strictly above the 08:00 block (2px visual gap, zero overlap)
+    expect(walkRect.bottom, lessThanOrEqualTo(classRect.top));
+    expect(classRect.top - walkRect.bottom, greaterThanOrEqualTo(1.5));
+  });
 }

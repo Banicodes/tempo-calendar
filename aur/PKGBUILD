@@ -1,7 +1,7 @@
 # Maintainer: Banicodes <https://github.com/Banicodes/tempo-calendar>
 pkgname=tempo-calendar-bin
-pkgver=4.0.8
-_tag=4.0.8
+pkgver=4.3.2
+_tag=4.3.2
 pkgrel=1
 pkgdesc="Secure Flutter calendar, recurring tasks, Pomodoro focus studio, and programmable reports"
 arch=('x86_64')

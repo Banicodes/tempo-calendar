@@ -41,3 +41,10 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Local makepkg & Supabase CLI build artifacts
+aur/src/
+aur/pkg/
+aur/*.tar.gz
+aur/*.pkg.tar.zst
+supabase/.temp/
