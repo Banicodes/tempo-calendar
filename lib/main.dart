@@ -20,6 +20,17 @@ bool isValidSupabaseUrl(String raw) {
   return false;
 }
 
+/// Enforces HTTPS for remote Supabase URLs while allowing local loopback dev servers.
+bool isValidSupabaseUrl(String raw) {
+  final uri = Uri.tryParse(raw.trim());
+  if (uri == null || uri.host.isEmpty) return false;
+  if (uri.scheme == 'https') return true;
+  if (uri.scheme == 'http' && (uri.host == 'localhost' || uri.host == '127.0.0.1')) {
+    return true;
+  }
+  return false;
+}
+
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 
